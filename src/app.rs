@@ -28,6 +28,13 @@ pub struct TreeRow {
     pub has_children: bool,
     /// Whether this folder is currently expanded.
     pub expanded: bool,
+    /// Whether this row is the last child among its siblings. Picks the
+    /// `└─` connector instead of `├─`.
+    pub is_last: bool,
+    /// One entry per ancestor level, outermost first: `true` when that
+    /// ancestor still has later siblings below it, so this row keeps drawing
+    /// its `│` guide at that level instead of blank space.
+    pub guides: Vec<bool>,
 }
 
 /// One row in the asset list.
@@ -68,6 +75,10 @@ pub struct App {
     assets_loading: bool,
     asset_cursor: usize,
 
+    /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
+    /// step with the tree pane's height (see `crate::ui::page_size`).
+    page_size: usize,
+
     tenant_name: Option<String>,
     env: Option<String>,
     /// Transient status line text.
@@ -92,6 +103,7 @@ impl App {
             assets_folder: None,
             assets_loading: false,
             asset_cursor: 0,
+            page_size: 10,
             tenant_name: None,
             env: None,
             status: "Connecting to Physna...".to_string(),
@@ -162,6 +174,41 @@ impl App {
         }
     }
 
+    /// The UUID of the folder whose assets are shown, for marking that row in
+    /// the tree. `None` is the tenant root (or nothing selected yet).
+    pub fn active_folder_uuid(&self) -> Option<Uuid> {
+        match self.assets_folder {
+            Some(Some(uuid)) => Some(uuid),
+            _ => None,
+        }
+    }
+
+    /// The path segments of the folder under the tree cursor, for the breadcrumb
+    /// line: `["Assembly", "parts"]` for `/Assembly/parts`. Empty for the
+    /// synthetic tenant root or before the tree has loaded.
+    pub fn breadcrumb_segments(&self) -> Vec<String> {
+        let Some(uuid) = self.rows.get(self.cursor).and_then(|row| row.uuid) else {
+            return Vec::new();
+        };
+        let Some(hierarchy) = &self.hierarchy else {
+            return Vec::new();
+        };
+        match hierarchy.get_path_for_folder(&uuid) {
+            Some(path) => path
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Set how many rows a PageUp/PageDown jump moves. The event loop calls this
+    /// with the tree pane's on-screen height so paging matches the viewport.
+    pub fn set_page_size(&mut self, rows: usize) {
+        self.page_size = rows.max(1);
+    }
+
     // ----- key handling -----
 
     /// Fold a key event into state, sending any resulting API commands. Returns
@@ -202,6 +249,13 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.cursor = self.cursor.saturating_sub(1);
             }
+            KeyCode::PageDown => {
+                let last = self.rows.len().saturating_sub(1);
+                self.cursor = (self.cursor + self.page_size).min(last);
+            }
+            KeyCode::PageUp => {
+                self.cursor = self.cursor.saturating_sub(self.page_size);
+            }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.open_folder(cmd_tx),
             KeyCode::Char('h') | KeyCode::Left => self.collapse_folder(),
             KeyCode::Tab => self.focus = Focus::Assets,
@@ -220,6 +274,13 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.asset_cursor = self.asset_cursor.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                let last = self.assets.len().saturating_sub(1);
+                self.asset_cursor = (self.asset_cursor + self.page_size).min(last);
+            }
+            KeyCode::PageUp => {
+                self.asset_cursor = self.asset_cursor.saturating_sub(self.page_size);
             }
             KeyCode::Tab => self.focus = Focus::Tree,
             KeyCode::Char('g') => self.asset_cursor = 0,
@@ -332,10 +393,21 @@ impl App {
             name: "/".to_string(),
             has_children: !hierarchy.root_uuids.is_empty(),
             expanded: true,
+            is_last: true,
+            guides: Vec::new(),
         }];
 
-        for root_uuid in sort_uuids_by_name(&hierarchy.root_uuids, &hierarchy) {
-            push_folder(&mut rows, &hierarchy, &self.expanded, root_uuid, 1);
+        let roots = sort_uuids_by_name(&hierarchy.root_uuids, &hierarchy);
+        for (index, root_uuid) in roots.iter().enumerate() {
+            push_folder(
+                &mut rows,
+                &hierarchy,
+                &self.expanded,
+                *root_uuid,
+                1,
+                index + 1 == roots.len(),
+                &[],
+            );
         }
 
         self.rows = rows;
@@ -361,13 +433,18 @@ fn sort_uuids_by_name(uuids: &[Uuid], hierarchy: &FolderHierarchy) -> Vec<Uuid> 
 }
 
 /// Append a folder (and, when expanded, its subfolders) to `rows`. Subfolders are
-/// sorted by name so the tree reads alphabetically.
+/// sorted by name so the tree reads alphabetically. `is_last` marks the final
+/// sibling (it gets the `└─` connector); `guides` records, per ancestor level,
+/// whether that ancestor still has later siblings, so children know whether to
+/// keep drawing its `│` guide.
 fn push_folder(
     rows: &mut Vec<TreeRow>,
     hierarchy: &FolderHierarchy,
     expanded: &HashSet<Uuid>,
     uuid: Uuid,
     depth: usize,
+    is_last: bool,
+    guides: &[bool],
 ) {
     let Some(node) = hierarchy.nodes.get(&uuid) else {
         return;
@@ -381,11 +458,26 @@ fn push_folder(
         name: node.name().to_string(),
         has_children,
         expanded: is_expanded,
+        is_last,
+        guides: guides.to_vec(),
     });
 
     if is_expanded {
-        for child in sort_uuids_by_name(&node.children, hierarchy) {
-            push_folder(rows, hierarchy, expanded, child, depth + 1);
+        let children = sort_uuids_by_name(&node.children, hierarchy);
+        // This folder's children sit one level deeper; they keep this folder's
+        // guide line only while it is not the last sibling.
+        let mut child_guides = guides.to_vec();
+        child_guides.push(!is_last);
+        for (index, child) in children.iter().enumerate() {
+            push_folder(
+                rows,
+                hierarchy,
+                expanded,
+                *child,
+                depth + 1,
+                index + 1 == children.len(),
+                &child_guides,
+            );
         }
     }
 }
@@ -404,9 +496,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn folder(name: &str, uuid: Uuid) -> FolderResponse {
+    fn folder(name: &str, uuid: Uuid, parent: Option<Uuid>) -> FolderResponse {
         let mut folder = FolderResponse::new(name);
         folder.uuid = uuid;
+        folder.parent_folder_uuid = parent;
         folder
     }
 
@@ -428,35 +521,35 @@ mod tests {
         nodes.insert(
             alpha,
             FolderNode {
-                folder: folder("alpha", alpha),
+                folder: folder("alpha", alpha, None),
                 children: vec![],
             },
         );
         nodes.insert(
             inner,
             FolderNode {
-                folder: folder("inner", inner),
+                folder: folder("inner", inner, Some(zeta)),
                 children: vec![],
             },
         );
         nodes.insert(
             zeta,
             FolderNode {
-                folder: folder("zeta", zeta),
+                folder: folder("zeta", zeta, None),
                 children: vec![inner],
             },
         );
         nodes.insert(
             sub,
             FolderNode {
-                folder: folder("sub", sub),
+                folder: folder("sub", sub, Some(mid)),
                 children: vec![],
             },
         );
         nodes.insert(
             mid,
             FolderNode {
-                folder: folder("mid", mid),
+                folder: folder("mid", mid, None),
                 children: vec![sub],
             },
         );
@@ -566,5 +659,88 @@ mod tests {
             other => panic!("expected ListAssets(None), got {other:?}"),
         }
         assert_eq!(app.active_folder_path(), "/");
+    }
+
+    #[test]
+    fn connector_metadata_marks_last_siblings_and_guides() {
+        let (hierarchy, _) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Expand zeta (the last root) so its child `inner` becomes visible.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+        }
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+
+        let row = |name: &str| app.rows().iter().find(|r| r.name == name).unwrap();
+        // Roots are alpha, mid, zeta: zeta is last, so it gets the └─ connector
+        // and no ancestor guides; alpha and mid are ├─.
+        assert!(row("zeta").is_last);
+        assert!(row("zeta").guides.is_empty());
+        assert!(!row("alpha").is_last);
+        assert!(!row("mid").is_last);
+        // `inner` is zeta's only (hence last) child. zeta is itself the last
+        // root, so inner's guide line is blank, not a continuing │.
+        assert!(row("inner").is_last);
+        assert_eq!(row("inner").guides, vec![false]);
+    }
+
+    #[test]
+    fn breadcrumb_segments_follow_the_cursor() {
+        let (hierarchy, _) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+
+        // The synthetic root has no segments of its own.
+        assert!(app.breadcrumb_segments().is_empty());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // Move onto zeta, then expand and step into its child `inner`.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+        }
+        assert_eq!(app.breadcrumb_segments(), vec!["zeta".to_string()]);
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+        app.handle_key(key(KeyCode::Char('j')), &tx);
+        assert_eq!(
+            app.breadcrumb_segments(),
+            vec!["zeta".to_string(), "inner".to_string()]
+        );
+    }
+
+    #[test]
+    fn page_keys_jump_by_the_page_size() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.set_page_size(2);
+
+        // Rows are /, alpha, mid, zeta (4 rows).
+        app.handle_key(key(KeyCode::PageDown), &tx);
+        assert_eq!(app.cursor(), 2);
+        app.handle_key(key(KeyCode::PageDown), &tx);
+        assert_eq!(app.cursor(), 3, "clamps at the last row");
+        app.handle_key(key(KeyCode::PageUp), &tx);
+        assert_eq!(app.cursor(), 1);
+    }
+
+    #[test]
+    fn active_folder_uuid_tracks_the_opened_folder() {
+        let (hierarchy, uuids) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        assert_eq!(app.active_folder_uuid(), None);
+        // Opening the synthetic root selects the tenant root, which has no UUID.
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert_eq!(app.active_folder_uuid(), None);
+        // Opening zeta makes it the active folder.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+        }
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+        assert_eq!(app.active_folder_uuid(), Some(uuids["zeta"]));
     }
 }

@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, processing status, assembly badge, size) on the right. Vim-style
   keybindings with arrow aliases, built on ratatui/crossterm. All API calls go
   through the PCLI2 library and reuse its configuration and credential store.
+- A breadcrumb line under the header that always shows the path of the folder
+  under the tree cursor, truncating from the left when it outgrows the line.
+- Connected folder tree: `├─`/`└─` connectors with `│` guide lines, expand
+  indicators (`▾`/`▸`), and the folder whose assets are shown highlighted in
+  the accent colour.
+- Pagination for long folder lists: `PgUp`/`PgDn` page by one screenful (the
+  page size follows the terminal height), a position counter in the tree pane
+  title, and a scrollbar that appears only when the tree overflows its pane.
+- Semantic status colours for asset processing state (finished green, in-flight
+  yellow, error red, everything else quiet grey).
 - `scripts/tui_screen.py`: development aid that drives the TUI through a PTY and
   reconstructs the rendered screen (requires `pyte`).
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.

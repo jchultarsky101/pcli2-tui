@@ -14,7 +14,9 @@ use std::time::Duration;
 use crossterm::{
     event::{self, Event, KeyEventKind},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
+    },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::runtime::Runtime;
@@ -70,6 +72,11 @@ fn event_loop(
     result_rx: &mut mpsc::UnboundedReceiver<UiMsg>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
+        // Keep a PageUp/PageDown jump about one screenful of the tree pane.
+        if let Ok((_, height)) = size() {
+            app.set_page_size(ui::page_size(height));
+        }
+
         terminal.draw(|frame| ui::render(frame, app))?;
 
         // Fold in any API results that arrived since the last frame.

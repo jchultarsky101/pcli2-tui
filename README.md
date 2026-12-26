@@ -27,19 +27,24 @@ cache are the same ones the `pcli2` command-line tool uses, so once you are
 logged in with `pcli2`, the TUI just works.
 
 ```
- pcli2-tui [env] tenant: <tenant>   26 assets
-┌ Folders ────────────────────────┬ Assets: /Assembly/parts ─────────────────┐
-│ /                              │ part_one.step                     finished │
-│   ▸ Assembly                   │ part_two.step                     finished │
-│     ▾ parts                ◀   │ bracket.step                      finished │
-│       ▸ Sub_A                  │ housing.step                    processing │
-└────────────────────────────────┴────────────────────────────────────────────┘
- j/k move · l/Enter open · h collapse · Tab assets · r refresh · q quit
+ pcli2-tui [shared] tenant: demo-1
+ / Assembly › parts
+┌ Folders 3 / 211               ┐┌ Assets: /Assembly/parts  1 / 4               ┐
+│▾ /                           ▲││part_one.step                    finished     │
+│├─ ▾ Assembly                 █││part_two.step                    finished     │
+││  └─ ▾ parts                 █││bracket.step                     finished     │
+││     └─ ▸ Sub_A              ║││housing.step                   processing     │
+│└─   alpha                    ▼││                                              │
+└───────────────────────────────┘└──────────────────────────────────────────────┘
+ j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab assets · r refresh · q quit
 ```
 
 ## Features
 
 - Folder tree navigation with expand/collapse and an active-folder selection.
+- A breadcrumb line that always shows where you are in the folder tree.
+- Page/scrollbar navigation (`PgUp`/`PgDn`, a position counter, and a scrollbar)
+  for trees with hundreds of folders.
 - Asset listing for the selected folder, with processing status and assembly
   badges.
 - Vim-style keybindings (with arrow-key aliases), designed not to collide with
@@ -82,6 +87,7 @@ assets.
 | `k` / `↑`      | Move up                                 |
 | `l` / `→` / `Enter` | Expand folder / open             |
 | `h` / `←`      | Collapse folder                         |
+| `PgDn` / `PgUp` | Page down / up through the list         |
 | `g` / `G`      | Jump to top / bottom of the list        |
 | `Tab`          | Switch between the folder and asset panes |
 | `r`            | Refresh the folder tree                 |
