@@ -1,0 +1,24 @@
+[package]
+name = "pcli2-tui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A terminal UI for browsing Physna folders and assets, built on the PCLI2 library"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jchultarsky101/pcli2-tui"
+readme = "README.md"
+authors = ["Julian Chultarsky <jchultarsky@physna.com>"]
+keywords = ["tui", "physna", "3d", "ratatui", "file-browser"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# PCLI2 is not yet published to crates.io, so this is a path dependency for
+# local development. Switch to a git or crates.io dependency before publishing
+# this crate (see CONTRIBUTING.md).
+pcli2 = { path = "../pcli2" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+uuid = { version = "1", features = ["serde"] }
+ratatui = "0.30"
+# Pinned to the crossterm line ratatui 0.30 uses (via ratatui-crossterm 0.1),
+# so the terminal state and event loop share one crossterm instance.
+crossterm = "0.29"

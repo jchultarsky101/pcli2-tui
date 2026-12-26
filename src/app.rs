@@ -1,0 +1,570 @@
+//! Application state: the folder tree model, the asset list, and the
+//! key/message handling that drives them.
+//!
+//! The UI thread owns an [`App`]. Network work happens in the API worker
+//! ([`crate::api`]); the worker sends [`crate::api::UiMsg`]s back and the app
+//! folds them into state. Keys are translated to [`crate::api::ApiCommand`]s.
+
+use std::collections::HashSet;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
+
+use pcli2::folder_hierarchy::FolderHierarchy;
+
+use crate::api::{ApiCommand, UiMsg};
+
+/// One visible row in the folder tree.
+#[derive(Debug, Clone)]
+pub struct TreeRow {
+    /// Indentation level (0 = the synthetic root).
+    pub depth: usize,
+    /// The folder's UUID. `None` is the synthetic tenant root (`/`), which has
+    /// no UUID of its own.
+    pub uuid: Option<Uuid>,
+    pub name: String,
+    /// Whether this folder has any subfolders.
+    pub has_children: bool,
+    /// Whether this folder is currently expanded.
+    pub expanded: bool,
+}
+
+/// One row in the asset list.
+#[derive(Debug, Clone)]
+pub struct AssetRow {
+    pub name: String,
+    pub status: String,
+    pub is_assembly: bool,
+    pub file_size: Option<u64>,
+}
+
+/// Which pane has keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Assets,
+}
+
+pub struct App {
+    /// The full folder hierarchy, once loaded.
+    hierarchy: Option<FolderHierarchy>,
+    /// UUIDs of expanded folders. The synthetic root is always expanded and is
+    /// not tracked here.
+    expanded: HashSet<Uuid>,
+    /// The flattened, visible tree rows (rebuilt whenever the hierarchy or the
+    /// expanded set changes).
+    rows: Vec<TreeRow>,
+    /// Index into `rows`.
+    cursor: usize,
+
+    focus: Focus,
+
+    /// Assets of the selected folder, sorted by name.
+    assets: Vec<AssetRow>,
+    /// The folder the current `assets` belong to (`None` = tenant root). Used to
+    /// discard stale results when folders are switched quickly.
+    assets_folder: Option<Option<Uuid>>,
+    assets_loading: bool,
+    asset_cursor: usize,
+
+    tenant_name: Option<String>,
+    env: Option<String>,
+    /// Transient status line text.
+    status: String,
+    /// A persistent error, rendered prominently until the next success.
+    error: Option<String>,
+    /// True until the first folder tree has arrived.
+    loading: bool,
+
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn new() -> Self {
+        App {
+            hierarchy: None,
+            expanded: HashSet::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            focus: Focus::Tree,
+            assets: Vec::new(),
+            assets_folder: None,
+            assets_loading: false,
+            asset_cursor: 0,
+            tenant_name: None,
+            env: None,
+            status: "Connecting to Physna...".to_string(),
+            error: None,
+            loading: true,
+            should_quit: false,
+        }
+    }
+
+    // ----- queries used by the renderer -----
+
+    pub fn rows(&self) -> &[TreeRow] {
+        &self.rows
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn focus(&self) -> Focus {
+        self.focus
+    }
+
+    pub fn assets(&self) -> &[AssetRow] {
+        &self.assets
+    }
+
+    pub fn asset_cursor(&self) -> usize {
+        self.asset_cursor
+    }
+
+    pub fn assets_loading(&self) -> bool {
+        self.assets_loading
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn tenant_name(&self) -> Option<&str> {
+        self.tenant_name.as_deref()
+    }
+
+    pub fn env(&self) -> Option<&str> {
+        self.env.as_deref()
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The canonical path of the folder whose assets are shown, with the leading
+    /// slash that Physna paths use (`FolderHierarchy` returns it without one).
+    pub fn active_folder_path(&self) -> String {
+        match self.assets_folder {
+            Some(Some(uuid)) => self
+                .hierarchy
+                .as_ref()
+                .and_then(|h| h.get_path_for_folder(&uuid))
+                .map(|p| format!("/{}", p))
+                .unwrap_or_else(|| "/?".to_string()),
+            Some(None) => "/".to_string(),
+            None => "-".to_string(),
+        }
+    }
+
+    // ----- key handling -----
+
+    /// Fold a key event into state, sending any resulting API commands. Returns
+    /// `true` when the app should quit.
+    pub fn handle_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        // Global keys first.
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('r') => {
+                let _ = cmd_tx.send(ApiCommand::RefreshTree);
+                self.status = "Refreshing folder tree...".to_string();
+                return false;
+            }
+            _ => {}
+        }
+
+        match self.focus {
+            Focus::Tree => self.handle_tree_key(key, cmd_tx),
+            Focus::Assets => self.handle_assets_key(key),
+        }
+        false
+    }
+
+    fn handle_tree_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.cursor + 1 < self.rows.len() {
+                    self.cursor += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.open_folder(cmd_tx),
+            KeyCode::Char('h') | KeyCode::Left => self.collapse_folder(),
+            KeyCode::Tab => self.focus = Focus::Assets,
+            KeyCode::Char('g') => self.cursor = 0,
+            KeyCode::Char('G') => self.cursor = self.rows.len().saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn handle_assets_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.asset_cursor + 1 < self.assets.len() {
+                    self.asset_cursor += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.asset_cursor = self.asset_cursor.saturating_sub(1);
+            }
+            KeyCode::Tab => self.focus = Focus::Tree,
+            KeyCode::Char('g') => self.asset_cursor = 0,
+            KeyCode::Char('G') => self.asset_cursor = self.assets.len().saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    /// Expand the folder under the cursor (if it has subfolders) and make it the
+    /// active folder, loading its assets.
+    fn open_folder(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let uuid = row.uuid;
+        let needs_expand = row.has_children && !row.expanded;
+
+        if let Some(uuid) = uuid.filter(|_| needs_expand) {
+            self.expanded.insert(uuid);
+            self.rebuild_rows();
+            self.clamp_cursor();
+        }
+
+        self.assets_folder = Some(uuid);
+        self.assets_loading = true;
+        self.assets.clear();
+        self.asset_cursor = 0;
+        self.status = "Loading assets...".to_string();
+        let _ = cmd_tx.send(ApiCommand::ListAssets(uuid));
+    }
+
+    /// Collapse the folder under the cursor, if it is expanded.
+    fn collapse_folder(&mut self) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        // The synthetic root is always expanded and has no UUID to collapse.
+        let Some(uuid) = row.uuid else {
+            return;
+        };
+        if !row.expanded || !self.expanded.remove(&uuid) {
+            return;
+        }
+        self.rebuild_rows();
+        self.clamp_cursor();
+    }
+
+    // ----- message handling -----
+
+    pub fn handle_msg(&mut self, msg: UiMsg) {
+        match msg {
+            UiMsg::InitOk { tenant_name, env } => {
+                self.tenant_name = Some(tenant_name);
+                self.env = Some(env);
+                self.error = None;
+                self.status = "Connected".to_string();
+            }
+            UiMsg::TreeLoaded { hierarchy } => {
+                self.hierarchy = Some(hierarchy);
+                self.rebuild_rows();
+                self.loading = false;
+                self.error = None;
+                self.status = format!("{} top-level folders", self.count_roots());
+            }
+            UiMsg::AssetsLoaded { folder, rows } => {
+                // Discard a result that no longer matches the selected folder.
+                if self.assets_folder == Some(folder) {
+                    self.assets = rows;
+                    self.assets_loading = false;
+                    self.asset_cursor = 0;
+                    self.error = None;
+                    self.status = format!("{} assets", self.assets.len());
+                }
+            }
+            UiMsg::Error(message) => {
+                self.error = Some(message.clone());
+                self.status = message;
+                self.loading = false;
+                self.assets_loading = false;
+            }
+        }
+    }
+
+    // ----- internals -----
+
+    fn count_roots(&self) -> usize {
+        self.hierarchy
+            .as_ref()
+            .map(|h| h.root_uuids.len())
+            .unwrap_or(0)
+    }
+
+    fn clamp_cursor(&mut self) {
+        if self.cursor >= self.rows.len() {
+            self.cursor = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    /// Rebuild the flattened, visible tree rows from the hierarchy and the
+    /// expanded set.
+    fn rebuild_rows(&mut self) {
+        let Some(hierarchy) = self.hierarchy.clone() else {
+            self.rows.clear();
+            return;
+        };
+
+        let mut rows = vec![TreeRow {
+            depth: 0,
+            uuid: None,
+            name: "/".to_string(),
+            has_children: !hierarchy.root_uuids.is_empty(),
+            expanded: true,
+        }];
+
+        for root_uuid in sort_uuids_by_name(&hierarchy.root_uuids, &hierarchy) {
+            push_folder(&mut rows, &hierarchy, &self.expanded, root_uuid, 1);
+        }
+
+        self.rows = rows;
+        self.clamp_cursor();
+    }
+}
+
+/// Return `uuids` sorted by folder name (case-sensitive), so the tree reads
+/// alphabetically regardless of the order the hierarchy stores them in.
+fn sort_uuids_by_name(uuids: &[Uuid], hierarchy: &FolderHierarchy) -> Vec<Uuid> {
+    let mut sorted = uuids.to_vec();
+    sorted.sort_by(|a, b| {
+        let name_of = |id: &Uuid| {
+            hierarchy
+                .nodes
+                .get(id)
+                .map(|n| n.name().to_string())
+                .unwrap_or_default()
+        };
+        name_of(a).cmp(&name_of(b))
+    });
+    sorted
+}
+
+/// Append a folder (and, when expanded, its subfolders) to `rows`. Subfolders are
+/// sorted by name so the tree reads alphabetically.
+fn push_folder(
+    rows: &mut Vec<TreeRow>,
+    hierarchy: &FolderHierarchy,
+    expanded: &HashSet<Uuid>,
+    uuid: Uuid,
+    depth: usize,
+) {
+    let Some(node) = hierarchy.nodes.get(&uuid) else {
+        return;
+    };
+    let has_children = !node.children.is_empty();
+    let is_expanded = expanded.contains(&uuid);
+
+    rows.push(TreeRow {
+        depth,
+        uuid: Some(uuid),
+        name: node.name().to_string(),
+        has_children,
+        expanded: is_expanded,
+    });
+
+    if is_expanded {
+        for child in sort_uuids_by_name(&node.children, hierarchy) {
+            push_folder(rows, hierarchy, expanded, child, depth + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use tokio::sync::mpsc;
+
+    use pcli2::folder_hierarchy::FolderNode;
+    use pcli2::model::FolderResponse;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn folder(name: &str, uuid: Uuid) -> FolderResponse {
+        let mut folder = FolderResponse::new(name);
+        folder.uuid = uuid;
+        folder
+    }
+
+    /// A small hierarchy with deliberately unsorted roots:
+    ///
+    /// ```text
+    /// /
+    /// ├── zeta   (child: inner)
+    /// ├── alpha  (leaf)
+    /// └── mid    (child: sub)
+    /// ```
+    ///
+    /// Returns the hierarchy plus a name -> uuid map for the tests to reference.
+    fn build_fixture() -> (FolderHierarchy, HashMap<String, Uuid>) {
+        let (zeta, inner) = (Uuid::new_v4(), Uuid::new_v4());
+        let (alpha, mid, sub) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            alpha,
+            FolderNode {
+                folder: folder("alpha", alpha),
+                children: vec![],
+            },
+        );
+        nodes.insert(
+            inner,
+            FolderNode {
+                folder: folder("inner", inner),
+                children: vec![],
+            },
+        );
+        nodes.insert(
+            zeta,
+            FolderNode {
+                folder: folder("zeta", zeta),
+                children: vec![inner],
+            },
+        );
+        nodes.insert(
+            sub,
+            FolderNode {
+                folder: folder("sub", sub),
+                children: vec![],
+            },
+        );
+        nodes.insert(
+            mid,
+            FolderNode {
+                folder: folder("mid", mid),
+                children: vec![sub],
+            },
+        );
+
+        let hierarchy = FolderHierarchy {
+            nodes,
+            root_uuids: vec![zeta, alpha, mid], // unsorted on purpose
+        };
+
+        let uuids = HashMap::from([
+            ("alpha".to_string(), alpha),
+            ("mid".to_string(), mid),
+            ("zeta".to_string(), zeta),
+            ("inner".to_string(), inner),
+            ("sub".to_string(), sub),
+        ]);
+
+        (hierarchy, uuids)
+    }
+
+    fn loaded_app() -> App {
+        let (hierarchy, _) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        app
+    }
+
+    fn row_names(app: &App) -> Vec<String> {
+        app.rows().iter().map(|r| r.name.clone()).collect()
+    }
+
+    #[test]
+    fn tree_roots_are_sorted_by_name() {
+        let app = loaded_app();
+        let names = row_names(&app);
+        // Row 0 is the synthetic root; the rest are the top-level folders, sorted.
+        assert_eq!(names[0], "/");
+        assert_eq!(&names[1..], &["alpha", "mid", "zeta"]);
+    }
+
+    #[test]
+    fn open_expands_and_collapse_hides_children() {
+        let (hierarchy, uuids) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Sorted roots are alpha, mid, zeta at rows 1..3; move to zeta (row 3).
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+        }
+        assert_eq!(app.rows()[app.cursor()].name, "zeta");
+
+        // Open it: expand (child appears) and request its assets.
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+        assert!(row_names(&app).contains(&"inner".to_string()));
+        match rx.try_recv() {
+            Ok(ApiCommand::ListAssets(uuid)) => {
+                assert_eq!(uuid, Some(uuids["zeta"]))
+            }
+            other => panic!("expected ListAssets(zeta), got {other:?}"),
+        }
+
+        // Collapse it: the child disappears again.
+        app.handle_key(key(KeyCode::Char('h')), &tx);
+        assert!(!row_names(&app).contains(&"inner".to_string()));
+    }
+
+    #[test]
+    fn cursor_clamps_at_both_ends() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Up from the top stays at 0.
+        app.handle_key(key(KeyCode::Char('k')), &tx);
+        assert_eq!(app.cursor(), 0);
+
+        // Down past the end clamps to the last row.
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+        }
+        assert_eq!(app.cursor(), app.rows().len() - 1);
+    }
+
+    #[test]
+    fn tab_switches_focus() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        assert_eq!(app.focus(), Focus::Tree);
+        app.handle_key(key(KeyCode::Tab), &tx);
+        assert_eq!(app.focus(), Focus::Assets);
+        app.handle_key(key(KeyCode::Tab), &tx);
+        assert_eq!(app.focus(), Focus::Tree);
+    }
+
+    #[test]
+    fn open_root_requests_root_assets() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // The cursor starts on the synthetic root; open it. (crossterm parses a
+        // real Enter keypress as KeyCode::Enter, never Char('\r').)
+        app.handle_key(key(KeyCode::Enter), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::ListAssets(uuid)) => assert_eq!(uuid, None),
+            other => panic!("expected ListAssets(None), got {other:?}"),
+        }
+        assert_eq!(app.active_folder_path(), "/");
+    }
+}

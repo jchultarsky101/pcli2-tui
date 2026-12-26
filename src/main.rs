@@ -1,0 +1,98 @@
+//! pcli2-tui — a terminal UI for browsing Physna folders and assets.
+//!
+//! The UI runs a synchronous event loop on the main thread. All network work
+//! happens in a background task (the API worker) that owns the PCLI2 client; the
+//! two communicate over unbounded channels so the UI never blocks on I/O.
+
+mod api;
+mod app;
+mod ui;
+
+use std::io::{self, Stdout};
+use std::time::Duration;
+
+use crossterm::{
+    event::{self, Event, KeyEventKind},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+use api::{ApiCommand, UiMsg, api_worker};
+use app::App;
+
+fn main() {
+    // Restore the terminal if we panic, so a crash does not leave the shell in
+    // raw mode on the alternate screen.
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        original_hook(info);
+    }));
+
+    if let Err(error) = run() {
+        eprintln!("pcli2-tui error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The API worker lives on a tokio runtime; the UI loop below is synchronous.
+    let runtime = Runtime::new()?;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ApiCommand>();
+    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<UiMsg>();
+    runtime.spawn(api_worker(cmd_rx, result_tx));
+
+    // Terminal setup.
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+
+    let mut app = App::new();
+    let outcome = event_loop(&mut terminal, &mut app, &cmd_tx, &mut result_rx);
+
+    // Terminal teardown, reached on both success and error.
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    outcome
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    cmd_tx: &mpsc::UnboundedSender<ApiCommand>,
+    result_rx: &mut mpsc::UnboundedReceiver<UiMsg>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        terminal.draw(|frame| ui::render(frame, app))?;
+
+        // Fold in any API results that arrived since the last frame.
+        while let Ok(msg) = result_rx.try_recv() {
+            app.handle_msg(msg);
+        }
+
+        if app.should_quit {
+            return Ok(());
+        }
+
+        // Wait for a key. The short timeout keeps the UI responsive to API results
+        // while idle; redraws happen every iteration regardless.
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                // Windows reports both press and release; only act on presses.
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if app.handle_key(key, cmd_tx) {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

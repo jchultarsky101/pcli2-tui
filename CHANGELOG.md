@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Two-pane folder/asset browser TUI: a navigable folder tree (expand/collapse,
+  active-folder selection) on the left and the selected folder's asset list
+  (name, processing status, assembly badge, size) on the right. Vim-style
+  keybindings with arrow aliases, built on ratatui/crossterm. All API calls go
+  through the PCLI2 library and reuse its configuration and credential store.
+- `scripts/tui_screen.py`: development aid that drives the TUI through a PTY and
+  reconstructs the rendered screen (requires `pyte`).
+- Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.
+- `examples/smoke.rs`: read-only check that drives the PCLI2 library end to end
+  (configuration, credentials, tenant, folder hierarchy, asset listing).

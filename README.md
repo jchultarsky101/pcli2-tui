@@ -1,0 +1,123 @@
+# pcli2-tui
+
+A terminal user interface for browsing [Physna](https://physna.com) folders and
+assets, built directly on the [PCLI2](https://github.com/jchultarsky101/pcli2)
+library.
+
+[![CI](https://img.shields.io/github/actions/workflow/status/jchultarsky101/pcli2-tui/rust.yml?label=CI)](https://github.com/jchultarsky101/pcli2-tui/actions/workflows/rust.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange)](#requirements)
+[![Contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen)](CONTRIBUTING.md)
+
+> **Status:** early development. The folder/asset browser is in progress; the
+> interface and feature set will evolve.
+
+## What it is
+
+`pcli2-tui` is a two-pane file-manager-style TUI for a Physna tenant:
+
+- **Left pane** — a navigable folder tree. Expand and collapse folders and pick
+  the active folder, like a web-based file manager.
+- **Right pane** — the assets contained in the selected folder.
+
+Every API call goes through the
+[PCLI2](https://github.com/jchultarsky101/pcli2) library — there is no separate
+API client and no shell-outs. Authentication, tenant selection, and the folder
+cache are the same ones the `pcli2` command-line tool uses, so once you are
+logged in with `pcli2`, the TUI just works.
+
+```
+ pcli2-tui [env] tenant: <tenant>   26 assets
+┌ Folders ────────────────────────┬ Assets: /Assembly/parts ─────────────────┐
+│ /                              │ part_one.step                     finished │
+│   ▸ Assembly                   │ part_two.step                     finished │
+│     ▾ parts                ◀   │ bracket.step                      finished │
+│       ▸ Sub_A                  │ housing.step                    processing │
+└────────────────────────────────┴────────────────────────────────────────────┘
+ j/k move · l/Enter open · h collapse · Tab assets · r refresh · q quit
+```
+
+## Features
+
+- Folder tree navigation with expand/collapse and an active-folder selection.
+- Asset listing for the selected folder, with processing status and assembly
+  badges.
+- Vim-style keybindings (with arrow-key aliases), designed not to collide with
+  terminal multiplexers such as Zellij.
+- Reuses the `pcli2` configuration and credential store — no second login.
+
+## Requirements
+
+- Rust **1.88** or newer (edition 2024).
+- A configured [PCLI2](https://github.com/jchultarsky101/pcli2): an environment,
+  credentials, and an active tenant. Set these up with the `pcli2` CLI first
+  (`pcli2 auth login`, `pcli2 tenant use`).
+
+## Installation
+
+`pcli2-tui` is not yet published. Build it from source alongside a `pcli2`
+checkout:
+
+```sh
+git clone https://github.com/jchultarsky101/pcli2-tui
+cd pcli2-tui
+# The crate depends on a sibling pcli2 checkout (see Cargo.toml).
+cargo install --path .
+```
+
+## Usage
+
+```sh
+pcli2-tui
+```
+
+The TUI opens on the active tenant's folder tree. Select a folder to list its
+assets.
+
+### Keybindings
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `↓`      | Move down                               |
+| `k` / `↑`      | Move up                                 |
+| `l` / `→` / `Enter` | Expand folder / open             |
+| `h` / `←`      | Collapse folder                         |
+| `g` / `G`      | Jump to top / bottom of the list        |
+| `Tab`          | Switch between the folder and asset panes |
+| `r`            | Refresh the folder tree                 |
+| `q` / `Ctrl-c` | Quit                                    |
+
+## Development
+
+```sh
+cargo build
+cargo test
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo run --example smoke   # verify the PCLI2 connection end to end
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
+
+## Roadmap
+
+- [x] Folder tree + asset browser (in progress)
+- [ ] Tenant switching
+- [ ] Asset search and filtering
+- [ ] Asset details and thumbnails
+- [ ] Upload / download from the TUI
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
