@@ -37,13 +37,74 @@ pub struct TreeRow {
     pub guides: Vec<bool>,
 }
 
-/// One row in the asset list.
+/// One row in the asset grid. The fields mirror the grid's columns
+/// (Name · Type · Size · Status · Created · Updated) so sorting and rendering
+/// read the same shape.
 #[derive(Debug, Clone)]
 pub struct AssetRow {
     pub name: String,
-    pub status: String,
-    pub is_assembly: bool,
+    /// The file extension (the part of the name after the last dot), e.g.
+    /// `"glb"`. The API's own `file_type` is near-constant (`"model"`), so the
+    /// extension from the name is the useful "type".
+    pub extension: Option<String>,
     pub file_size: Option<u64>,
+    pub status: String,
+    /// Creation timestamp, ISO 8601 (`"2026-05-10T22:24:09.169Z"`). Lexicographic
+    /// order on the raw string is chronological order.
+    pub created_at: Option<String>,
+    /// Last-update timestamp, ISO 8601.
+    pub updated_at: Option<String>,
+    pub is_assembly: bool,
+}
+
+/// A column of the asset grid that can be sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Type,
+    Size,
+    Status,
+    Created,
+    Updated,
+}
+
+impl SortColumn {
+    /// The sortable columns, in the order `s` cycles through them.
+    pub const ALL: [SortColumn; 6] = [
+        SortColumn::Name,
+        SortColumn::Type,
+        SortColumn::Size,
+        SortColumn::Status,
+        SortColumn::Created,
+        SortColumn::Updated,
+    ];
+
+    /// The next column in the cycle (wraps around).
+    pub fn next(self) -> SortColumn {
+        let index = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    /// The header label for this column.
+    pub fn label(self) -> &'static str {
+        match self {
+            SortColumn::Name => "Name",
+            SortColumn::Type => "Type",
+            SortColumn::Size => "Size",
+            SortColumn::Status => "Status",
+            SortColumn::Created => "Created",
+            SortColumn::Updated => "Updated",
+        }
+    }
+}
+
+/// The file extension of a name (the part after the last `.`), for the Type
+/// column. `None` when the name has no dot.
+pub fn file_extension(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.to_string())
+        .filter(|extension| !extension.is_empty())
 }
 
 /// Which pane has keyboard focus.
@@ -67,8 +128,12 @@ pub struct App {
 
     focus: Focus,
 
-    /// Assets of the selected folder, sorted by name.
+    /// Assets of the selected folder.
     assets: Vec<AssetRow>,
+    /// The column the assets are currently sorted by, and whether that sort is
+    /// descending. `s` cycles the column, `S` flips the direction.
+    sort_column: SortColumn,
+    sort_desc: bool,
     /// The folder the current `assets` belong to (`None` = tenant root). Used to
     /// discard stale results when folders are switched quickly.
     assets_folder: Option<Option<Uuid>>,
@@ -100,6 +165,8 @@ impl App {
             cursor: 0,
             focus: Focus::Tree,
             assets: Vec::new(),
+            sort_column: SortColumn::default(),
+            sort_desc: false,
             assets_folder: None,
             assets_loading: false,
             asset_cursor: 0,
@@ -133,6 +200,15 @@ impl App {
 
     pub fn asset_cursor(&self) -> usize {
         self.asset_cursor
+    }
+
+    /// The column the asset grid is sorted by, and whether it is descending.
+    pub fn sort_column(&self) -> SortColumn {
+        self.sort_column
+    }
+
+    pub fn sort_desc(&self) -> bool {
+        self.sort_desc
     }
 
     pub fn assets_loading(&self) -> bool {
@@ -283,6 +359,14 @@ impl App {
                 self.asset_cursor = self.asset_cursor.saturating_sub(self.page_size);
             }
             KeyCode::Tab => self.focus = Focus::Tree,
+            KeyCode::Char('s') => {
+                self.sort_column = self.sort_column.next();
+                self.sort_assets();
+            }
+            KeyCode::Char('S') => {
+                self.sort_desc = !self.sort_desc;
+                self.sort_assets();
+            }
             KeyCode::Char('g') => self.asset_cursor = 0,
             KeyCode::Char('G') => self.asset_cursor = self.assets.len().saturating_sub(1),
             _ => {}
@@ -349,6 +433,7 @@ impl App {
                 // Discard a result that no longer matches the selected folder.
                 if self.assets_folder == Some(folder) {
                     self.assets = rows;
+                    self.sort_assets();
                     self.assets_loading = false;
                     self.asset_cursor = 0;
                     self.error = None;
@@ -377,6 +462,27 @@ impl App {
         if self.cursor >= self.rows.len() {
             self.cursor = self.rows.len().saturating_sub(1);
         }
+    }
+
+    /// Order `assets` by the current sort column. Ties fall back to the name so
+    /// the order stays stable and readable whatever the column. `None` values
+    /// (an asset with no size, say) sort before any value in ascending order.
+    fn sort_assets(&mut self) {
+        let column = self.sort_column;
+        let desc = self.sort_desc;
+        self.assets.sort_by(|a, b| {
+            let primary = match column {
+                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortColumn::Type => a.extension.cmp(&b.extension),
+                SortColumn::Size => a.file_size.cmp(&b.file_size),
+                SortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
+                SortColumn::Created => a.created_at.cmp(&b.created_at),
+                SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
+            };
+            let tiebreak = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            let order = primary.then(tiebreak);
+            if desc { order.reverse() } else { order }
+        });
     }
 
     /// Rebuild the flattened, visible tree rows from the hierarchy and the
@@ -579,6 +685,104 @@ mod tests {
 
     fn row_names(app: &App) -> Vec<String> {
         app.rows().iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// An asset row for the sorting tests. Only the fields that matter to the
+    /// column under test are filled in; the rest are neutral.
+    fn asset(name: &str) -> AssetRow {
+        AssetRow {
+            name: name.to_string(),
+            extension: None,
+            file_size: None,
+            status: "finished".to_string(),
+            created_at: None,
+            updated_at: None,
+            is_assembly: false,
+        }
+    }
+
+    #[test]
+    fn sort_cycle_and_reverse() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // Sorting is an asset-pane action; switch focus there first.
+        app.focus = Focus::Assets;
+        app.assets = vec![asset("b"), asset("a")];
+
+        assert_eq!(app.sort_column(), SortColumn::Name);
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.sort_column(), SortColumn::Type);
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.sort_column(), SortColumn::Size);
+        // Wraps around after Updated.
+        app.sort_column = SortColumn::Updated;
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.sort_column(), SortColumn::Name);
+
+        // S flips the direction without changing the column.
+        let column = app.sort_column();
+        app.handle_key(key(KeyCode::Char('S')), &tx);
+        assert!(app.sort_desc());
+        assert_eq!(app.sort_column(), column);
+        app.handle_key(key(KeyCode::Char('S')), &tx);
+        assert!(!app.sort_desc());
+    }
+
+    #[test]
+    fn sort_orders_by_the_chosen_column() {
+        let mut app = loaded_app();
+        // Deliberately unsorted: name, extension, size all disagree.
+        let mut rows = vec![asset("charlie"), asset("alpha"), asset("bravo")];
+        rows[0].extension = Some("stl".into());
+        rows[0].file_size = Some(300);
+        rows[0].created_at = Some("2026-01-03T00:00:00Z".into());
+        rows[1].extension = Some("glb".into());
+        rows[1].file_size = Some(100);
+        rows[1].created_at = Some("2026-01-01T00:00:00Z".into());
+        rows[2].extension = Some("par".into());
+        rows[2].file_size = Some(200);
+        rows[2].created_at = Some("2026-01-02T00:00:00Z".into());
+        app.assets = rows;
+
+        // Default: by name (alpha, bravo, charlie).
+        app.sort_assets();
+        let names: Vec<&str> = app.assets().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "bravo", "charlie"]);
+
+        // By size ascending: alpha(100), bravo(200), charlie(300).
+        app.sort_column = SortColumn::Size;
+        app.sort_assets();
+        let sizes: Vec<u64> = app.assets().iter().filter_map(|r| r.file_size).collect();
+        assert_eq!(sizes, [100, 200, 300]);
+
+        // Same column, reversed: charlie(300) first.
+        app.sort_desc = true;
+        app.sort_assets();
+        assert_eq!(app.assets()[0].name, "charlie");
+
+        // By extension ascending: glb, par, stl.
+        app.sort_column = SortColumn::Type;
+        app.sort_desc = false;
+        app.sort_assets();
+        let exts: Vec<&str> = app
+            .assets()
+            .iter()
+            .filter_map(|r| r.extension.as_deref())
+            .collect();
+        assert_eq!(exts, ["glb", "par", "stl"]);
+
+        // By created ascending: the 01-01 asset first.
+        app.sort_column = SortColumn::Created;
+        app.sort_assets();
+        assert_eq!(app.assets()[0].name, "alpha");
+    }
+
+    #[test]
+    fn file_extension_is_the_part_after_the_last_dot() {
+        assert_eq!(file_extension("rivet_medium.glb").as_deref(), Some("glb"));
+        assert_eq!(file_extension("archive.tar.gz").as_deref(), Some("gz"));
+        assert_eq!(file_extension("no_extension"), None);
+        assert_eq!(file_extension("trailing."), None);
     }
 
     #[test]

@@ -127,18 +127,20 @@ pub async fn api_worker(
                     .await;
                 match outcome {
                     Ok(list) => {
-                        let mut rows: Vec<AssetRow> = list
+                        // Ordering is the UI's concern (the user can sort on any
+                        // column), so the worker only maps the raw fields.
+                        let rows: Vec<AssetRow> = list
                             .iter()
                             .map(|asset| AssetRow {
                                 name: asset.name(),
-                                status: asset.normalized_processing_status(),
-                                is_assembly: asset.is_assembly(),
+                                extension: crate::app::file_extension(&asset.name()),
                                 file_size: asset.file_size(),
+                                status: asset.normalized_processing_status(),
+                                created_at: asset.created_at().cloned(),
+                                updated_at: asset.updated_at().cloned(),
+                                is_assembly: asset.is_assembly(),
                             })
                             .collect();
-                        // AssetList is a map; sort by name (case-insensitively) for
-                        // a stable, readable order.
-                        rows.sort_by_key(|row| row.name.to_lowercase());
                         let _ = result_tx.send(UiMsg::AssetsLoaded { folder, rows });
                     }
                     Err(e) => {

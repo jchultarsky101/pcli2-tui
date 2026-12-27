@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   title, and a scrollbar that appears only when the tree overflows its pane.
 - Semantic status colours for asset processing state (finished green, in-flight
   yellow, error red, everything else quiet grey).
+- The asset pane is a sortable grid — Name · Type · Size · Status · Created ·
+  Updated. `s` cycles the sort column and `S` reverses the direction; the active
+  column is marked `▲`/`▼` in the header. Sorting is client-side (the data is
+  already loaded), so it is instant. The Type column shows the file extension
+  taken from the name (the API's own `file_type` is near-constant), and
+  Created/Updated show the date part of the ISO timestamp while sorting on the
+  full timestamp keeps the order chronological.
 - `scripts/tui_screen.py`: development aid that drives the TUI through a PTY and
   reconstructs the rendered screen (requires `pyte`).
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.

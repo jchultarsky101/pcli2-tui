@@ -18,7 +18,8 @@ library.
 
 - **Left pane** — a navigable folder tree. Expand and collapse folders and pick
   the active folder, like a web-based file manager.
-- **Right pane** — the assets contained in the selected folder.
+- **Right pane** — the selected folder's assets as a sortable grid: name, type,
+  size, processing status, created, and updated.
 
 Every API call goes through the
 [PCLI2](https://github.com/jchultarsky101/pcli2) library — there is no separate
@@ -29,14 +30,14 @@ logged in with `pcli2`, the TUI just works.
 ```
  pcli2-tui [shared] tenant: demo-1
  / Assembly › parts
-┌ Folders 3 / 211               ┐┌ Assets: /Assembly/parts  1 / 4               ┐
-│▾ /                           ▲││part_one.step                    finished     │
-│├─ ▾ Assembly                 █││part_two.step                    finished     │
-││  └─ ▾ parts                 █││bracket.step                     finished     │
-││     └─ ▸ Sub_A              ║││housing.step                   processing     │
-│└─   alpha                    ▼││                                              │
-└───────────────────────────────┘└──────────────────────────────────────────────┘
- j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab assets · r refresh · q quit
+┌ Folders 3 / 211                 ┐┌ Assets: /Assembly/parts  1 / 4                                          ┐
+│▾ /                             ▲││Name ▲               Type   Size      Status      Created     Updated    │
+│├─ ▾ Assembly                   █││part_one.step        step   1.4 MB    finished    2026-05-10  2026-06-28 │
+││  └─ ▾ parts                   █││part_two.step        step   2.1 MB    finished    2026-05-10  2026-06-28 │
+││     └─ ▸ Sub_A                ║││bracket.stl          stl    890 KB    finished    2026-05-11  2026-06-28 │
+│└─   alpha                      ▼││housing.step         step   3.2 MB    processing  2026-05-12  2026-06-28 │
+└─────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────┘
+ j/k move · s sort · S reverse · PgUp/PgDn page · Tab folders · r refresh · q quit
 ```
 
 ## Features
@@ -45,8 +46,11 @@ logged in with `pcli2`, the TUI just works.
 - A breadcrumb line that always shows where you are in the folder tree.
 - Page/scrollbar navigation (`PgUp`/`PgDn`, a position counter, and a scrollbar)
   for trees with hundreds of folders.
-- Asset listing for the selected folder, with processing status and assembly
-  badges.
+- A sortable asset grid for the selected folder: name, type, size, processing
+  status, created, and updated. `s` cycles the sort column, `S` reverses the
+  direction; the active column is marked in the header.
+- Processing status is colour-coded by meaning — finished green, in-flight
+  yellow, error red — and assemblies carry a `⚙` icon.
 - Vim-style keybindings (with arrow-key aliases), designed not to collide with
   terminal multiplexers such as Zellij.
 - Reuses the `pcli2` configuration and credential store — no second login.
@@ -89,6 +93,8 @@ assets.
 | `h` / `←`      | Collapse folder                         |
 | `PgDn` / `PgUp` | Page down / up through the list         |
 | `g` / `G`      | Jump to top / bottom of the list        |
+| `s`            | Cycle the asset grid's sort column      |
+| `S`            | Reverse the sort direction              |
 | `Tab`          | Switch between the folder and asset panes |
 | `r`            | Refresh the folder tree                 |
 | `q` / `Ctrl-c` | Quit                                    |
@@ -108,6 +114,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 ## Roadmap
 
 - [x] Folder tree + asset browser (in progress)
+- [x] Sortable asset grid (sort on name / type / size / status / created / updated)
+- [ ] Theming (colour palette configurable)
 - [ ] Tenant switching
 - [ ] Asset search and filtering
 - [ ] Asset details and thumbnails

@@ -12,18 +12,25 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
-        ScrollbarState,
+        Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Table, TableState,
     },
 };
 
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, SortColumn};
 
 /// The focused pane's border and the folder you are in.
 const ACCENT: Color = Color::Cyan;
 /// Chrome that is not the point: tree guide lines, breadcrumb separators, the
 /// unfocused pane's border.
 const MUTED: Color = Color::DarkGray;
+
+/// Widths of the asset grid's fixed columns. The Name column takes whatever is
+/// left over, so the grid degrades gracefully on wide terminals.
+const TYPE_WIDTH: u16 = 6;
+const SIZE_WIDTH: u16 = 9;
+const STATUS_WIDTH: u16 = 11;
+const DATE_WIDTH: u16 = 11;
 
 /// How many tree rows fit on screen for a terminal `height` rows tall: the
 /// header, breadcrumb and footer plus the pane's top and bottom borders. The
@@ -255,8 +262,11 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let inner = block.inner(area);
-    let scrollable = total > inner.height as usize;
-    let list_area = if scrollable {
+    // The header row takes one line, so the body overflows the pane once there
+    // are more rows than the pane has left after the header.
+    let body_height = inner.height.saturating_sub(1) as usize;
+    let scrollable = total > body_height;
+    let table_area = if scrollable {
         Rect {
             width: inner.width.saturating_sub(1),
             ..inner
@@ -267,36 +277,67 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(block, area);
 
-    let items: Vec<ListItem> = app
+    let header = Row::new(SortColumn::ALL.iter().map(|column| {
+        let active = *column == app.sort_column();
+        let label = match active {
+            true => format!(
+                "{} {}",
+                column.label(),
+                if app.sort_desc() { "▼" } else { "▲" }
+            ),
+            false => column.label().to_string(),
+        };
+        let style = Style::default().add_modifier(Modifier::BOLD);
+        let style = if active { style.fg(ACCENT) } else { style };
+        Cell::new(Span::styled(label, style))
+    }));
+
+    let rows: Vec<Row> = app
         .assets()
         .iter()
         .map(|asset| {
-            let mut spans = vec![];
+            // Name cell: the assembly icon, then the name.
+            let mut name_spans = vec![];
             if asset.is_assembly {
-                spans.push(Span::styled("⚙ ", Style::default().fg(Color::Magenta)));
+                name_spans.push(Span::styled("⚙ ", Style::default().fg(Color::Magenta)));
             }
-            spans.push(Span::raw(asset.name.clone()));
-            if let Some(size) = asset.file_size {
-                spans.push(Span::styled(
-                    format!(" ({})", human_size(size)),
+            name_spans.push(Span::raw(asset.name.clone()));
+
+            Row::new(vec![
+                Cell::new(Line::from(name_spans)),
+                Cell::new(asset.extension.clone().unwrap_or_default()),
+                Cell::new(Span::styled(
+                    right_align(&format_size(asset.file_size), SIZE_WIDTH as usize),
                     Style::default().fg(MUTED),
-                ));
-            }
-            spans.push(Span::styled(
-                format!("  {}", asset.status),
-                Style::default().fg(status_color(&asset.status)),
-            ));
-            ListItem::new(Line::from(spans))
+                )),
+                Cell::new(Span::styled(
+                    asset.status.clone(),
+                    Style::default().fg(status_color(&asset.status)),
+                )),
+                Cell::new(format_date(asset.created_at.as_deref())),
+                Cell::new(format_date(asset.updated_at.as_deref())),
+            ])
         })
         .collect();
 
-    let mut state = ListState::default();
-    if !items.is_empty() {
-        state.select(Some(app.asset_cursor().min(items.len() - 1)));
+    let widths = [
+        Constraint::Min(10), // Name: whatever is left
+        Constraint::Length(TYPE_WIDTH),
+        Constraint::Length(SIZE_WIDTH),
+        Constraint::Length(STATUS_WIDTH),
+        Constraint::Length(DATE_WIDTH),
+        Constraint::Length(DATE_WIDTH),
+    ];
+
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.asset_cursor().min(rows.len() - 1)));
     }
 
-    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, list_area, &mut state);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(table, table_area, &mut state);
 
     if scrollable {
         let bar_area = Rect {
@@ -318,7 +359,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Focus::Tree => {
             "j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab assets · r refresh · q quit"
         }
-        Focus::Assets => "j/k move · PgUp/PgDn page · Tab folders · r refresh · q quit",
+        Focus::Assets => {
+            "j/k move · s sort · S reverse · PgUp/PgDn page · Tab folders · r refresh · q quit"
+        }
     };
     frame.render_widget(Paragraph::new(format!(" {hints} ")), area);
 }
@@ -381,4 +424,29 @@ fn human_size(bytes: u64) -> String {
         unit += 1;
     }
     format!("{size:.1} {}", UNITS[unit])
+}
+
+/// The Size column's cell: a formatted byte count, or blank when the API did
+/// not report one (common on the demo tenant).
+fn format_size(bytes: Option<u64>) -> String {
+    bytes.map(human_size).unwrap_or_default()
+}
+
+/// The Created/Updated columns show the date part of an ISO 8601 timestamp
+/// (`"2026-05-10"`), which is what fits a grid column and still reads
+/// chronologically. Blank when the asset has no timestamp.
+fn format_date(iso: Option<&str>) -> String {
+    iso.map(|stamp| stamp.split('T').next().unwrap_or(stamp).to_string())
+        .unwrap_or_default()
+}
+
+/// Right-align `text` in `width` columns (for the numeric Size column), so the
+/// numbers line up on their least-significant digit.
+fn right_align(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        text.to_string()
+    } else {
+        format!("{}{}", " ".repeat(width - len), text)
+    }
 }
