@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outgrows the terminal). It opens from the asset grid or from an open search
   results window; `y` copies the same text to the system clipboard and the
   status line reports the outcome; Esc closes it.
+- Geometric part-to-part search: `m` opens a similarity threshold box for the
+  selected asset (pre-filled with 80, the CLI's own default; Enter searches,
+  Esc cancels, a threshold outside 0–100 or not a number says so and keeps the
+  box open). The tenant's parts that match it at least that closely open in the
+  results window — the search grid plus a Similarity column, titled with what
+  the matches are similar *to*. `r` runs it again, and a failed geometric
+  search opens the error overlay and retries like a text search does.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

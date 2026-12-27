@@ -31,6 +31,9 @@ pub enum ApiCommand {
     ListAssets(Option<Uuid>),
     /// Text-search the whole tenant for assets matching `query`.
     Search { query: String },
+    /// Geometrically search the whole tenant for parts similar to `asset_uuid`
+    /// — every asset whose similarity to it is at least `threshold` percent.
+    GeometricSearch { asset_uuid: Uuid, threshold: f64 },
 }
 
 /// What failed. The UI uses this to name the failure ("Listing assets
@@ -47,6 +50,8 @@ pub enum ErrorOperation {
     ListingAssets,
     /// A text search failed.
     Searching,
+    /// A geometric search failed.
+    GeometricSearching,
 }
 
 impl ErrorOperation {
@@ -58,6 +63,7 @@ impl ErrorOperation {
             ErrorOperation::RefreshingTree => "Refreshing tree",
             ErrorOperation::ListingAssets => "Listing assets",
             ErrorOperation::Searching => "Searching",
+            ErrorOperation::GeometricSearching => "Geometric search",
         }
     }
 
@@ -94,6 +100,14 @@ pub enum UiMsg {
         query: String,
         rows: Vec<SearchRow>,
         truncated: bool,
+    },
+    /// The geometric results are ready. `asset_uuid` and `threshold` echo the
+    /// request so the UI can discard a result that no longer matches the
+    /// reference on screen. Every row carries its similarity percentage.
+    GeometricResults {
+        asset_uuid: Uuid,
+        threshold: f64,
+        rows: Vec<SearchRow>,
     },
     /// A failure, with the operation that failed and a message fit to show the
     /// user. The UI names the failure, offers a retry, and marks the pane.
@@ -298,6 +312,8 @@ async fn command_loop(
                                     status: asset.normalized_processing_status(),
                                     created_at: asset.created_at().cloned(),
                                     updated_at: asset.updated_at().cloned(),
+                                    // A text match carries no similarity.
+                                    similarity: None,
                                 }
                             })
                             .collect();
@@ -311,6 +327,53 @@ async fn command_loop(
                         let _ = result_tx.send(UiMsg::Error {
                             operation: ErrorOperation::Searching,
                             message: format!("Could not search the tenant: {e}"),
+                        });
+                    }
+                }
+            }
+            ApiCommand::GeometricSearch {
+                asset_uuid,
+                threshold,
+            } => {
+                // The empty folder list searches the whole tenant, the same
+                // scope the CLI's geometric match uses.
+                let outcome = client
+                    .geometric_search(&tenant_uuid, &asset_uuid, threshold, &[])
+                    .await;
+                match outcome {
+                    Ok(response) => {
+                        // Each match carries the same AssetResponse a text
+                        // match does, plus its similarity percentage; the same
+                        // conversion maps it onto the fields the grid shows.
+                        let rows: Vec<SearchRow> = response
+                            .matches
+                            .iter()
+                            .map(|geo_match| {
+                                let asset: Asset = (&geo_match.asset).into();
+                                let name = asset.name();
+                                SearchRow {
+                                    name: name.clone(),
+                                    uuid: asset.uuid().to_string(),
+                                    path: asset.path(),
+                                    is_assembly: asset.is_assembly(),
+                                    extension: crate::app::file_extension(&name),
+                                    status: asset.normalized_processing_status(),
+                                    created_at: asset.created_at().cloned(),
+                                    updated_at: asset.updated_at().cloned(),
+                                    similarity: Some(geo_match.match_percentage),
+                                }
+                            })
+                            .collect();
+                        let _ = result_tx.send(UiMsg::GeometricResults {
+                            asset_uuid,
+                            threshold,
+                            rows,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::GeometricSearching,
+                            message: format!("Could not search for similar parts: {e}"),
                         });
                     }
                 }

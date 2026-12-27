@@ -42,6 +42,10 @@ const STATUS_WIDTH: u16 = 11;
 const DATE_WIDTH: u16 = 11;
 /// The full hyphenated UUID (8-4-4-4-12).
 const UUID_WIDTH: u16 = 36;
+/// The geometric grid's Similarity column: the "Similarity" header plus the
+/// widest percentage ("100.0%"). Only geometric matches grow the column; a
+/// text match carries no similarity.
+const SIMILARITY_WIDTH: u16 = 11;
 /// The search grid's Path column grows to the longest match's path, so full
 /// paths display, capped at this width so one pathological path cannot blow the
 /// layout up; longer paths are truncated with an ellipsis. Search is
@@ -102,6 +106,8 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
         render_error_overlay(frame, app, frame.area());
     } else if app.detail_open() {
         render_detail_popup(frame, app, frame.area());
+    } else if app.geo_input_open() {
+        render_geo_input(frame, app, frame.area());
     } else if app.search_results_open() {
         render_search_results(frame, app, frame.area(), state);
     } else if app.search_input_open() {
@@ -436,6 +442,61 @@ fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), input);
 }
 
+/// The geometric threshold box: a small centred panel that opens on `m`, in
+/// the shape of the search input box. Every key types into the threshold;
+/// Enter runs the geometric search, Esc cancels. While it is open the panes
+/// behind it fade back — it is the only bright thing on screen.
+fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
+    let width = 56.min(area.width.saturating_sub(2));
+    // Two borders, the prompt line, a blank line, and the key hints.
+    let height = 5;
+    let input = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(" Similarity threshold ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .padding(Padding::horizontal(1));
+
+    // The text budget: borders, padding, and the cursor block. A threshold
+    // longer than that shows its tail, so the cursor never leaves the box.
+    let budget = (width as usize).saturating_sub(4).saturating_sub(1);
+    let shown: String = app
+        .threshold_text()
+        .chars()
+        .rev()
+        .take(budget)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(MUTED)),
+            Span::raw(shown),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("enter", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" search · "),
+            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" cancel"),
+        ]),
+    ];
+
+    // Clear the box's area first so the panes behind it do not show through —
+    // the box is an opaque popup, like the error overlay.
+    frame.render_widget(Clear, input);
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), input);
+}
+
 /// The width of the search grid's Path column: the longest match's path, so
 /// full paths display, capped at [`MAX_PATH_WIDTH`] so one pathological path
 /// cannot blow the layout up. Computed once per search, so the layout is stable
@@ -467,6 +528,9 @@ fn ellipsize(text: &str, width: usize) -> String {
 /// UUID, Name frozen, horizontal scroll when the window is too narrow). It is
 /// modal over the folder view:
 /// Esc closes it back to the folders.
+///
+/// The same window shows geometric matches: it says what they are similar
+/// *to* instead of a query, and grows a Similarity column.
 fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // The window floats with a two-column margin on every side.
     let width = area.width.saturating_sub(4);
@@ -479,13 +543,22 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     };
 
     let total = app.search_rows().len();
+    let geometric = app.search_geometric();
     // ` Search "rivet" · 3 / 12 ` — the query, then the cursor position;
-    // `(more)` when the limit cut the result set short.
-    let mut title = format!(" Search \"{}\" ", app.search_query());
+    // `(more)` when the limit cut the result set short. Geometric matches
+    // name what they are similar *to* instead of a query.
+    let subject = if geometric {
+        format!(
+            "Similar to \"{}\"",
+            app.geo_reference_name().unwrap_or_default()
+        )
+    } else {
+        format!("Search \"{}\"", app.search_query())
+    };
+    let mut title = format!(" {subject} ");
     if total > 0 {
         title = format!(
-            " Search \"{}\" · {} / {}{} ",
-            app.search_query(),
+            " {subject} · {} / {}{} ",
             app.search_cursor() + 1,
             total,
             if app.search_truncated() {
@@ -528,8 +601,16 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     // superset of the folder grid (Name · Assembly · Type · Status · Created ·
     // Updated · UUID) plus the folder path a tenant-wide search needs.
     let path_width = path_column_width(app.search_rows());
-    let fixed_width =
-        path_width + ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + UUID_WIDTH + 7;
+    let fixed_width = path_width
+        + ASSEMBLY_WIDTH
+        + TYPE_WIDTH
+        + STATUS_WIDTH
+        + 2 * DATE_WIDTH
+        + UUID_WIDTH
+        + 7
+        // Geometric matches grow a Similarity column (and its share of the
+        // column spacing).
+        + u16::from(geometric) * (SIMILARITY_WIDTH + 1);
     let natural_width = MIN_NAME_WIDTH + fixed_width;
     let h_overflow = natural_width.saturating_sub(inner.width);
     let h_scroll = app.search_h_scroll().min(h_overflow);
@@ -550,9 +631,18 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
 
     let header = Row::new(
         [
-            "Name", "Path", "Assembly", "Type", "Status", "Created", "Updated", "UUID",
+            "Name",
+            "Path",
+            "Assembly",
+            "Type",
+            "Status",
+            "Created",
+            "Updated",
+            "UUID",
+            "Similarity",
         ]
         .iter()
+        .take(8 + usize::from(geometric))
         .map(|label| {
             Cell::new(Span::styled(
                 *label,
@@ -565,7 +655,7 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
         .search_rows()
         .iter()
         .map(|row| {
-            Row::new(vec![
+            let mut cells = vec![
                 // Name: the frozen identifier column.
                 Cell::new(row.name.clone()),
                 // Path: where the match lives — the context a tenant-wide
@@ -586,11 +676,21 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
                 Cell::new(format_date(row.created_at.as_deref())),
                 Cell::new(format_date(row.updated_at.as_deref())),
                 Cell::new(row.uuid.clone()),
-            ])
+            ];
+            if geometric {
+                // Similarity: the percentage the geometric search matched,
+                // the number the whole window exists for.
+                cells.push(Cell::new(
+                    row.similarity
+                        .map(|similarity| format!("{similarity:.1}%"))
+                        .unwrap_or_default(),
+                ));
+            }
+            Row::new(cells)
         })
         .collect();
 
-    let widths = [
+    let mut widths = vec![
         Constraint::Min(MIN_NAME_WIDTH), // Name: frozen, whatever is left
         Constraint::Length(path_width),
         Constraint::Length(ASSEMBLY_WIDTH),
@@ -600,6 +700,9 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
         Constraint::Length(DATE_WIDTH),
         Constraint::Length(UUID_WIDTH),
     ];
+    if geometric {
+        widths.push(Constraint::Length(SIMILARITY_WIDTH));
+    }
 
     // The table state is kept across frames (ui.search_table) so its scroll
     // offset survives.
@@ -708,6 +811,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
         || app.detail_open()
+        || app.geo_input_open()
         || app.search_input_open()
         || app.search_results_open();
     let focused = app.focus() == Focus::Tree && !dimmed;
@@ -815,6 +919,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
         || app.detail_open()
+        || app.geo_input_open()
         || app.search_input_open()
         || app.search_results_open();
     let focused = app.focus() == Focus::Assets && !dimmed;
@@ -1035,7 +1140,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
-    let hints: &[(&str, &str)] = if app.search_input_open() {
+    let hints: &[(&str, &str)] = if app.search_input_open() || app.geo_input_open() {
+        // The search box and the threshold box act on the same keys.
         &[("Enter", "search"), ("Esc", "cancel")]
     } else if app.detail_open() {
         &[("y", "copy"), ("Esc", "close"), ("q", "quit")]
@@ -1150,9 +1256,10 @@ mod tests {
 
     use super::*;
     use crate::api::UiMsg;
-    use crate::app::SearchRow;
+    use crate::app::{AssetRow, SearchRow};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
+    use uuid::Uuid;
 
     /// Render the app onto an off-screen buffer of the given size and return
     /// the screen as strings, so a test can assert on what the user would
@@ -1196,6 +1303,7 @@ mod tests {
             status: "finished".to_string(),
             created_at: None,
             updated_at: None,
+            similarity: None,
         }
     }
 
@@ -1282,6 +1390,7 @@ mod tests {
                 status: "finished".to_string(),
                 created_at: Some("2026-05-09T08:00:00Z".to_string()),
                 updated_at: Some("2026-05-10T22:24:09Z".to_string()),
+                similarity: None,
             }],
             truncated: true,
         });
@@ -1507,5 +1616,82 @@ mod tests {
         assert_eq!(wrapped_line_count("one two three", 7), 2);
         // "three" outgrows the width here and splits, like Wrap does.
         assert_eq!(wrapped_line_count("one two three", 4), 4);
+    }
+
+    /// An app with one asset loaded in the folder grid and the grid focused —
+    /// the starting point for the geometric tests.
+    fn app_with_one_asset() -> App {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.assets_folder = Some(None); // the tenant root
+        app.handle_msg(UiMsg::AssetsLoaded {
+            folder: None,
+            rows: vec![AssetRow {
+                name: "rivet.glb".to_string(),
+                uuid: "0d9ff1e6-1234-5678-9abc-def012345678".to_string(),
+                is_assembly: false,
+                extension: Some("glb".to_string()),
+                status: "finished".to_string(),
+                created_at: None,
+                updated_at: None,
+            }],
+        });
+        app.handle_key(key(KeyCode::Tab), &tx);
+        app
+    }
+
+    #[test]
+    fn threshold_box_shows_the_prefilled_value_and_keys() {
+        let mut app = app_with_one_asset();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+
+        let screen = screen_sized(&app, 80, 24);
+        // The box names itself, shows the pre-filled threshold and the cursor,
+        // and the keys that act on it.
+        assert!(screen.contains("Similarity threshold"));
+        assert!(screen.contains("80"));
+        assert!(screen.contains("▌"));
+        assert!(screen.contains("enter search"));
+        assert!(screen.contains("esc cancel"));
+    }
+
+    #[test]
+    fn geometric_window_shows_similarity_and_what_it_is_similar_to() {
+        let mut app = app_with_one_asset();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // `m` opens the threshold box; clear the pre-filled 80, type 87.5,
+        // and run.
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        for ch in "87.5".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        app.handle_msg(UiMsg::GeometricResults {
+            asset_uuid: Uuid::parse_str("0d9ff1e6-1234-5678-9abc-def012345678").unwrap(),
+            threshold: 87.5,
+            rows: vec![SearchRow {
+                name: "rivet_copy.glb".to_string(),
+                uuid: "1a2b3c4d-5e6f-4789-abcd-ef0123456789".to_string(),
+                path: "/fixtures/rivet_copy.glb".to_string(),
+                is_assembly: false,
+                extension: Some("glb".to_string()),
+                status: "finished".to_string(),
+                created_at: None,
+                updated_at: None,
+                similarity: Some(87.5),
+            }],
+        });
+
+        let screen = screen_sized(&app, 160, 24);
+        // The window names what the match is similar *to* and grows the
+        // Similarity column.
+        assert!(screen.contains("Similar to \"rivet.glb\""));
+        assert!(screen.contains("Similarity"));
+        assert!(screen.contains("87.5%"));
+        // The text window's query title is gone.
+        assert!(!screen.contains("Search \""));
     }
 }

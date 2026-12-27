@@ -67,6 +67,9 @@ logged in with `pcli2`, the TUI just works.
 - Details popup: `d` shows the selected asset's every field — one per line,
   with the full path never truncated — and `y` copies the same text to the
   system clipboard.
+- Geometric part-to-part search: `m` asks for a similarity threshold (pre-filled
+  with 80), and the tenant's parts that match the selected asset at least that
+  closely open in the results window with a Similarity column.
 - Processing status is colour-coded by meaning — finished green, in-flight
   yellow, error red — and assemblies carry a `⚙` icon.
 - Mouse support: click to focus a pane and select a row, the wheel scrolls the
@@ -120,6 +123,7 @@ assets.
 | `/`            | Open the search input box (search the whole tenant) |
 | `d`            | Open the details popup for the selected asset |
 | `y`            | Copy the details popup's fields to the clipboard (while it is open) |
+| `m`            | Open the similarity threshold box (geometric search) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
 | `q` / `Ctrl-c` | Quit                                    |
@@ -148,7 +152,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [ ] Theming (colour palette configurable)
 - [ ] Tenant switching
 - [x] Tenant-wide text search
-- [ ] Geometric part-to-part search
+- [x] Geometric part-to-part search
 - [x] Asset details popup with clipboard copy
 - [ ] Upload / download from the TUI
 

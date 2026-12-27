@@ -79,7 +79,8 @@ pub struct AssetRow {
 /// One row in the search results grid. A superset of [`AssetRow`]: every
 /// column the folder grid shows (Name · Assembly · Type · Status · Created ·
 /// Updated · UUID) is here, plus the asset's path — search is tenant-wide, so
-/// where the match lives is context the folder grid never needed.
+/// where the match lives is context the folder grid never needed — and the
+/// similarity percentage a geometric match carries.
 #[derive(Debug, Clone)]
 pub struct SearchRow {
     pub name: String,
@@ -95,6 +96,9 @@ pub struct SearchRow {
     pub created_at: Option<String>,
     /// Last-update timestamp, ISO 8601.
     pub updated_at: Option<String>,
+    /// The similarity percentage (0.0–100.0) of a geometric match. `None` for
+    /// a text match, which carries no similarity.
+    pub similarity: Option<f64>,
 }
 
 /// Every field of one asset, for the details popup (`d`) and the clipboard
@@ -302,6 +306,20 @@ pub struct App {
     search_h_scroll: u16,
     /// True while a search request is in flight.
     search_loading: bool,
+    /// True while the geometric threshold box is open (`m`). While it is open
+    /// every key types into the threshold, so nothing else moves.
+    geo_input: bool,
+    /// The threshold being typed into the box.
+    threshold_text: String,
+    /// True while the results window shows geometric matches rather than text
+    /// matches: the window grows a Similarity column and says what it is
+    /// similar *to*.
+    search_geometric: bool,
+    /// The geometric search's reference: `(asset uuid, name, threshold)`. Set
+    /// when `m` opens the threshold box, updated when the search runs. `r`
+    /// re-runs it, the box pre-fills its threshold, and a result whose
+    /// reference differs is discarded when it arrives.
+    geo_reference: Option<(Uuid, String, f64)>,
 
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
@@ -360,6 +378,10 @@ impl App {
             search_cursor: 0,
             search_h_scroll: 0,
             search_loading: false,
+            geo_input: false,
+            threshold_text: String::new(),
+            search_geometric: false,
+            geo_reference: None,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -462,12 +484,37 @@ impl App {
         self.search_loading
     }
 
+    /// True while the geometric threshold box is open (`m`).
+    pub fn geo_input_open(&self) -> bool {
+        self.geo_input
+    }
+
+    /// The threshold being typed into the box.
+    pub fn threshold_text(&self) -> &str {
+        &self.threshold_text
+    }
+
+    /// True while the results window shows geometric matches rather than text
+    /// matches.
+    pub fn search_geometric(&self) -> bool {
+        self.search_geometric
+    }
+
+    /// The reference asset's name, for the geometric window's title: what the
+    /// matches are similar *to*.
+    pub fn geo_reference_name(&self) -> Option<&str> {
+        self.geo_reference
+            .as_ref()
+            .map(|(_, name, _)| name.as_str())
+    }
+
     /// True when the last failure was a search — the results window uses this
     /// to say "search failed" instead of pretending to have no matches.
     pub fn search_load_failed(&self) -> bool {
-        self.error
-            .as_ref()
-            .is_some_and(|e| e.operation == ErrorOperation::Searching)
+        matches!(
+            self.error.as_ref().map(|e| e.operation),
+            Some(ErrorOperation::Searching | ErrorOperation::GeometricSearching)
+        )
     }
 
     /// The column the asset grid is sorted by, and whether it is descending.
@@ -660,6 +707,14 @@ impl App {
             return false;
         }
 
+        // The geometric threshold box is modal over everything but the error
+        // overlay and the details popup: every key types into the threshold
+        // except the ones that act on it (Enter runs, Esc cancels, Ctrl-c
+        // quits).
+        if self.geo_input {
+            return self.handle_geo_input_key(key, cmd_tx);
+        }
+
         // The search input box is modal over the folder view: every key types
         // into the query except the ones that act on it (Enter, Esc, Ctrl-c).
         if self.search_input {
@@ -706,6 +761,12 @@ impl App {
                 self.open_detail();
                 return false;
             }
+            // `m` opens the geometric threshold box for the selected asset:
+            // the same asset context as `d`.
+            KeyCode::Char('m') => {
+                self.open_geo_input();
+                return false;
+            }
             _ => {}
         }
 
@@ -731,6 +792,16 @@ impl App {
                 // The failed search runs again, query and all.
                 let query = self.search_query.clone();
                 self.run_search(query, cmd_tx);
+            }
+            Some(ErrorOperation::GeometricSearching) => {
+                // The failed geometric search runs again, reference and
+                // threshold and all.
+                if let Some((asset_uuid, name, threshold)) = self.geo_reference.as_ref() {
+                    let asset_uuid = *asset_uuid;
+                    let name = name.clone();
+                    let threshold = *threshold;
+                    self.run_geometric(asset_uuid, name, threshold, cmd_tx);
+                }
             }
             Some(op) if op.is_startup() => {
                 self.status = "Connecting to Physna...".to_string();
@@ -784,6 +855,117 @@ impl App {
         }
     }
 
+    /// Open the geometric threshold box for the selected asset — the row under
+    /// the cursor in the open search results window, else the asset under the
+    /// cursor in the folder grid (only when that pane has focus). The box
+    /// pre-fills the last search's threshold (80 the first time). Returns
+    /// whether the box opened.
+    fn open_geo_input(&mut self) -> bool {
+        // The selected row's identifier and name, whichever grid is in play.
+        let selected = if self.search_results {
+            self.search_rows
+                .get(self.search_cursor)
+                .map(|row| (row.uuid.as_str(), row.name.as_str()))
+        } else if self.focus == Focus::Assets {
+            self.assets
+                .get(self.asset_cursor)
+                .map(|row| (row.uuid.as_str(), row.name.as_str()))
+        } else {
+            None
+        };
+        let Some((uuid_text, name)) = selected else {
+            return false;
+        };
+        let Ok(asset_uuid) = Uuid::parse_str(uuid_text) else {
+            return false;
+        };
+        // Pre-fill the last search's threshold; 80 is the CLI's own default.
+        let threshold = self
+            .geo_reference
+            .as_ref()
+            .map_or(80.0, |(_, _, threshold)| *threshold);
+        self.geo_reference = Some((asset_uuid, name.to_string(), threshold));
+        self.geo_input = true;
+        // Display prints the shortest round-tripping form: 80.0 is "80",
+        // 87.5 is "87.5".
+        self.threshold_text = format!("{threshold}");
+        true
+    }
+
+    /// Fold a key into the open geometric threshold box. Every printable
+    /// character types; Enter runs the search when the threshold parses to a
+    /// percentage from 0 to 100 (anything else says so and keeps the box
+    /// open), Esc cancels, Ctrl-c quits. The box is modal: nothing underneath
+    /// moves while it is open.
+    fn handle_geo_input_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.geo_input = false;
+                self.threshold_text.clear();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Enter => match self.threshold_text.trim().parse::<f64>() {
+                Ok(threshold) if (0.0..=100.0).contains(&threshold) => {
+                    self.geo_input = false;
+                    self.threshold_text.clear();
+                    if let Some((asset_uuid, name, _)) = self.geo_reference.as_ref() {
+                        let asset_uuid = *asset_uuid;
+                        let name = name.clone();
+                        self.run_geometric(asset_uuid, name, threshold, cmd_tx);
+                    }
+                }
+                _ => {
+                    self.status = "Threshold must be a number from 0 to 100".to_string();
+                }
+            },
+            KeyCode::Backspace | KeyCode::Delete => {
+                self.threshold_text.pop();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.threshold_text.push(ch);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Run a geometric search: open the results window (spinner and all),
+    /// remember the reference, and ask the worker. A result whose reference
+    /// differs is discarded when it arrives, so a fast second search cannot
+    /// show the first search's matches.
+    fn run_geometric(
+        &mut self,
+        asset_uuid: Uuid,
+        name: String,
+        threshold: f64,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) {
+        self.geo_reference = Some((asset_uuid, name, threshold));
+        self.search_geometric = true;
+        self.search_results = true;
+        self.search_rows.clear();
+        self.search_cursor = 0;
+        self.search_h_scroll = 0;
+        // Geometric results are not cut short by a limit: the worker pages
+        // through everything the endpoint has.
+        self.search_truncated = false;
+        self.search_loading = true;
+        self.status = "Searching for similar parts...".to_string();
+        self.request_in_flight = true;
+        self.request_label = "Geometric search".to_string();
+        let _ = cmd_tx.send(ApiCommand::GeometricSearch {
+            asset_uuid,
+            threshold,
+        });
+    }
+
     /// Fold a key into the open search input box. Every printable character
     /// types; Enter runs the search, Esc cancels, Ctrl-c quits. The box is
     /// modal: nothing underneath moves while it is open.
@@ -827,6 +1009,9 @@ impl App {
     /// first search's matches.
     fn run_search(&mut self, query: String, cmd_tx: &UnboundedSender<ApiCommand>) {
         self.search_query = query;
+        // A text search replaces whatever the window showed: geometric or
+        // text.
+        self.search_geometric = false;
         self.search_results = true;
         self.search_rows.clear();
         self.search_cursor = 0;
@@ -842,7 +1027,8 @@ impl App {
     }
 
     /// Fold a key into the open search results window: navigation, horizontal
-    /// scroll, `r` to run the query again, `d` to open the details popup, `e`
+    /// scroll, `r` to run the window's search again, `d` to open the details
+    /// popup, `m` to search for parts similar to the row under the cursor, `e`
     /// to reopen the error overlay, Esc to close the window, q/Ctrl-c to quit.
     fn handle_search_results_key(
         &mut self,
@@ -883,11 +1069,21 @@ impl App {
             // Horizontal scroll of the grid when its columns do not all fit.
             KeyCode::Left => self.scroll_search_h(-i32::from(H_SCROLL_STEP)),
             KeyCode::Right => self.scroll_search_h(i32::from(H_SCROLL_STEP)),
-            // `r` runs the query again — the same "refresh" language as the
-            // folder view.
+            // `r` runs the window's search again — the same "refresh"
+            // language as the folder view: the geometric search re-runs with
+            // its reference and threshold, the text search with its query.
             KeyCode::Char('r') => {
-                let query = self.search_query.clone();
-                self.run_search(query, cmd_tx);
+                if self.search_geometric {
+                    if let Some((asset_uuid, name, threshold)) = self.geo_reference.as_ref() {
+                        let asset_uuid = *asset_uuid;
+                        let name = name.clone();
+                        let threshold = *threshold;
+                        self.run_geometric(asset_uuid, name, threshold, cmd_tx);
+                    }
+                } else {
+                    let query = self.search_query.clone();
+                    self.run_search(query, cmd_tx);
+                }
             }
             // The header chip's "e to view": reopen the overlay for the last
             // failure even from inside the window.
@@ -898,6 +1094,11 @@ impl App {
             // top of the window.
             KeyCode::Char('d') => {
                 self.open_detail();
+            }
+            // `m` opens the geometric threshold box for the row under the
+            // cursor: find parts similar to the selected match.
+            KeyCode::Char('m') => {
+                self.open_geo_input();
             }
             _ => {}
         }
@@ -1057,8 +1258,11 @@ impl App {
                 rows,
                 truncated,
             } => {
-                // Discard a result that no longer matches the query on screen.
-                if query == self.search_query {
+                // Discard a result that no longer matches the query on screen
+                // — or one that arrives while the window shows geometric
+                // matches (a text search that was already in flight when `m`
+                // took over the window).
+                if query == self.search_query && !self.search_geometric {
                     self.search_rows = rows;
                     self.search_truncated = truncated;
                     self.search_loading = false;
@@ -1071,6 +1275,34 @@ impl App {
                         self.error_overlay = false;
                     }
                     self.status = format!("{} matches", self.search_rows.len());
+                }
+            }
+            UiMsg::GeometricResults {
+                asset_uuid,
+                threshold,
+                rows,
+            } => {
+                // Discard a result that no longer matches the reference on
+                // screen (a fast second geometric search cannot show the
+                // first search's matches).
+                if self
+                    .geo_reference
+                    .as_ref()
+                    .is_some_and(|(uuid, _, t)| *uuid == asset_uuid && *t == threshold)
+                {
+                    self.search_rows = rows;
+                    self.search_truncated = false;
+                    self.search_loading = false;
+                    self.search_cursor = 0;
+                    self.search_h_scroll = 0;
+                    self.request_in_flight = false;
+                    // A geometric failure is cleared by a geometric search
+                    // that arrives.
+                    if self.search_load_failed() {
+                        self.error = None;
+                        self.error_overlay = false;
+                    }
+                    self.status = format!("{} similar parts", self.search_rows.len());
                 }
             }
             UiMsg::Error { operation, message } => {
@@ -1131,9 +1363,15 @@ impl App {
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
-        // The error overlay, the details popup and the search windows are
-        // modal: the mouse is ignored while any of them is open.
-        if self.error_overlay || self.detail.is_some() || self.search_input || self.search_results {
+        // The error overlay, the details popup, the threshold box and the
+        // search windows are modal: the mouse is ignored while any of them is
+        // open.
+        if self.error_overlay
+            || self.detail.is_some()
+            || self.geo_input
+            || self.search_input
+            || self.search_results
+        {
             return;
         }
         let (tree_area, assets_area) = pane_areas(area);
@@ -1420,6 +1658,8 @@ mod tests {
             status: "finished".to_string(),
             created_at: Some("2026-01-01T00:00:00Z".to_string()),
             updated_at: None,
+            // A text match carries no similarity.
+            similarity: None,
         }
     }
 
@@ -2287,5 +2527,229 @@ mod tests {
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.detail().is_some());
+    }
+
+    /// An asset with a real UUID, for the geometric tests.
+    fn geo_asset(name: &str) -> AssetRow {
+        let mut row = asset(name);
+        row.uuid = "0d9ff1e6-1234-5678-9abc-def012345678".to_string();
+        row
+    }
+
+    const GEO_UUID: &str = "0d9ff1e6-1234-5678-9abc-def012345678";
+
+    #[test]
+    fn m_opens_the_threshold_box_prefilled_with_eighty() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+
+        // `m` opens the box for the asset under the cursor, pre-filled with
+        // the CLI's own default.
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        assert!(app.geo_input_open());
+        assert_eq!(app.threshold_text(), "80");
+
+        // The tree pane has no asset context: `m` does nothing there.
+        app.handle_key(key(KeyCode::Esc), &tx);
+        app.focus = Focus::Tree;
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        assert!(!app.geo_input_open());
+    }
+
+    #[test]
+    fn the_threshold_box_runs_the_geometric_search() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        // Clear the pre-filled 80 and type a threshold of our own.
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        for ch in "87.5".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+
+        // The box closes and the results window opens, spinning.
+        assert!(!app.geo_input_open());
+        assert!(app.search_results_open());
+        assert!(app.search_geometric());
+        assert!(app.search_loading());
+        match rx.try_recv() {
+            Ok(ApiCommand::GeometricSearch {
+                asset_uuid,
+                threshold,
+            }) => {
+                assert_eq!(asset_uuid.to_string(), GEO_UUID);
+                assert_eq!(threshold, 87.5);
+            }
+            other => panic!("expected GeometricSearch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_threshold_box_rejects_a_bad_threshold() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+
+        // A threshold that is not a number says so and keeps the box open.
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        for ch in "abc".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert!(app.geo_input_open());
+        assert_eq!(app.status(), "Threshold must be a number from 0 to 100");
+        assert!(!app.search_results_open());
+
+        // Neither does one out of range.
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Backspace), &tx);
+        }
+        for ch in "999".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert!(app.geo_input_open());
+        assert!(!app.search_results_open());
+    }
+
+    #[test]
+    fn esc_cancels_the_threshold_box_without_searching() {
+        let mut app = loaded_app();
+        let (tx, rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.geo_input_open());
+        assert!(!app.search_results_open());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn geometric_results_fold_in_and_stale_ones_are_discarded() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Enter), &tx); // run with the pre-filled 80
+        let uuid = Uuid::parse_str(GEO_UUID).unwrap();
+
+        // A result for a different reference is discarded.
+        app.handle_msg(UiMsg::GeometricResults {
+            asset_uuid: Uuid::new_v4(),
+            threshold: 80.0,
+            rows: vec![search_row("stale")],
+        });
+        assert!(app.search_rows().is_empty());
+        // So is one for a different threshold of the same reference.
+        app.handle_msg(UiMsg::GeometricResults {
+            asset_uuid: uuid,
+            threshold: 90.0,
+            rows: vec![search_row("stale")],
+        });
+        assert!(app.search_rows().is_empty());
+
+        // The one for the reference on screen lands.
+        app.handle_msg(UiMsg::GeometricResults {
+            asset_uuid: uuid,
+            threshold: 80.0,
+            rows: vec![search_row("hit")],
+        });
+        assert_eq!(app.search_rows().len(), 1);
+        assert!(!app.search_loading());
+        assert_eq!(app.status(), "1 similar parts");
+    }
+
+    #[test]
+    fn r_reruns_the_geometric_search_with_its_reference() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Enter), &tx);
+        rx.try_recv().ok(); // discard the GeometricSearch the run sent
+        let uuid = Uuid::parse_str(GEO_UUID).unwrap();
+
+        // `r` in the window runs it again, reference and threshold and all.
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::GeometricSearch {
+                asset_uuid,
+                threshold,
+            }) => {
+                assert_eq!(asset_uuid, uuid);
+                assert_eq!(threshold, 80.0);
+            }
+            other => panic!("expected GeometricSearch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn m_from_the_search_window_uses_the_row_under_the_cursor() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        app.search_rows = vec![search_row("a")];
+        app.search_loading = false;
+
+        // `m` inside the window references the row under the search cursor.
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        assert!(app.geo_input_open());
+        assert_eq!(app.threshold_text(), "80");
+        assert_eq!(app.geo_reference_name(), Some("a"));
+    }
+
+    #[test]
+    fn a_text_search_replaces_the_geometric_window() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert!(app.search_geometric());
+
+        // A text search takes the window back: no Similarity column, and a
+        // text result that arrives meanwhile is no longer folded in.
+        app.handle_key(key(KeyCode::Esc), &tx); // close the geometric window
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "riv".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert!(!app.search_geometric());
+        assert!(app.search_results_open());
+    }
+
+    #[test]
+    fn mouse_is_ignored_while_the_threshold_box_is_open() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+        let ui = UiState::default();
+
+        let cursor = app.cursor();
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+        assert!(app.geo_input_open());
     }
 }

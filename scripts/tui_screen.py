@@ -76,8 +76,10 @@ def main():
         drain(master, stream, time.time() + 1.0)
     drain(master, stream, time.time() + 3.0)
 
+    # Ctrl-c quits from every pane and every modal (the input boxes treat `q`
+    # as a character to type, so it cannot be the quit key here).
     try:
-        os.write(master, b"q")
+        os.write(master, b"\x03")
     except OSError:
         pass
     drain(master, stream, time.time() + 0.6)
