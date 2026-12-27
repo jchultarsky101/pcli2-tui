@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Two-pane folder/asset browser TUI: a navigable folder tree (expand/collapse,
-  active-folder selection) on the left and the selected folder's asset list
-  (name, processing status, assembly badge) on the right. Vim-style
-  keybindings with arrow aliases, built on ratatui/crossterm. All API calls go
-  through the PCLI2 library and reuse its configuration and credential store.
+  active-folder selection) on the left and the selected folder's asset grid on
+  the right. Vim-style keybindings with arrow aliases, built on
+  ratatui/crossterm. All API calls go through the PCLI2 library and reuse its
+  configuration and credential store.
 - A breadcrumb line under the header that always shows the path of the folder
   under the tree cursor, truncating from the left when it outgrows the line.
 - Connected folder tree: `├─`/`└─` connectors with `│` guide lines, expand
@@ -23,17 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   title, and a scrollbar that appears only when the tree overflows its pane.
 - Semantic status colours for asset processing state (finished green, in-flight
   yellow, error red, everything else quiet grey).
-- The asset pane is a sortable grid — Name · Type · Status · Created · Updated.
-  `s` cycles the sort column and `S` reverses the direction; the active column
-  is marked `▲`/`▼` in the header. Sorting is client-side (the data is already
-  loaded), so it is instant. The Type column shows the file extension taken from
-  the name (the API's own `file_type` is near-constant), and Created/Updated show
-  the date part of the ISO timestamp while sorting on the full timestamp keeps
-  the order chronological. There is no Size column: the API never reports one
-  for assets on this tenant.
+- The asset pane is a sortable grid — Name · Assembly · Type · Status · Created
+  · Updated · UUID. `s` cycles the sort column and `S` reverses the direction;
+  the active column is marked `▲`/`▼` in the header. The assembly badge (`⚙`)
+  has its own column and the UUID column shows the asset's full identifier.
+  Sorting is client-side (the data is already loaded), so it is instant. The
+  Type column shows the file extension taken from the name (the API's own
+  `file_type` is near-constant), and Created/Updated show the date part of the
+  ISO timestamp while sorting on the full timestamp keeps the order
+  chronological. There is no Size column: the API never reports one for assets
+  on this tenant.
 - Horizontal scrolling for the asset grid: when the columns do not fit the pane,
   `←`/`→` shift the visible window (a horizontal scrollbar shows the position)
-  instead of squeezing the columns.
+  instead of squeezing the columns. The Name column stays frozen at the left
+  edge while the rest scroll, so every row stays identifiable.
+- An activity spinner (braille dots) that animates in the header and the panes
+  while an API request is in flight, from the moment it is sent until the
+  response is rendered.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.
@@ -44,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.
 - `examples/smoke.rs`: read-only check that drives the PCLI2 library end to end
   (configuration, credentials, tenant, folder hierarchy, asset listing).
+
+### Changed
+- The header title is now the project's display name, `PCLI2 TUI`, with dim
+  middot separators between the environment and tenant, and the footer's key
+  hints are styled (bold keys, quiet actions) so they read at a glance. The pane
+  titles are consistent (` Folders 1 / 211 `, ` Assets /Ralph · 1 / 35 `).
 
 ### Fixed
 - Mouse clicks on a scrolled pane select the row actually under the pointer. The

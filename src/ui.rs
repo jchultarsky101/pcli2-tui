@@ -29,11 +29,21 @@ const MUTED: Color = Color::DarkGray;
 /// Widths of the asset grid's fixed columns, and the narrowest the Name column
 /// gets. When the pane is too narrow for every column at its full width, the
 /// grid scrolls horizontally instead of squeezing the columns (see
-/// [`render_assets`]).
+/// [`render_assets`]). The Name column is the one that stays frozen while the
+/// rest scroll.
 const MIN_NAME_WIDTH: u16 = 10;
+/// Fits the "Assembly" header plus its `▲`/`▼` sort marker.
+const ASSEMBLY_WIDTH: u16 = 10;
 const TYPE_WIDTH: u16 = 6;
 const STATUS_WIDTH: u16 = 11;
 const DATE_WIDTH: u16 = 11;
+/// The full hyphenated UUID (8-4-4-4-12).
+const UUID_WIDTH: u16 = 36;
+
+/// The activity spinner: ten braille-dot frames, cycled while an API request is
+/// in flight. The event loop advances [`crate::app::App::spinner_frame`] on
+/// every tick, so the dots keep moving until the response is rendered.
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// How many tree rows fit on screen for a terminal `height` rows tall: the
 /// header, breadcrumb and footer plus the pane's top and bottom borders. The
@@ -114,33 +124,47 @@ pub fn asset_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::styled(
-        " pcli2-tui ",
+        " PCLI2 TUI ",
         Style::default().add_modifier(Modifier::BOLD),
     )];
 
     if let Some(env) = app.env() {
+        spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
         spans.push(Span::styled(
-            format!("[{env}] "),
+            format!("[{env}]"),
             Style::default().fg(Color::Cyan),
         ));
     }
     if let Some(tenant) = app.tenant_name() {
-        spans.push(Span::raw(format!("tenant: {tenant}   ")));
+        spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+        spans.push(Span::raw(format!("tenant: {tenant}")));
     }
 
+    // The right-hand slot carries one thing at a time: a persistent error, the
+    // in-flight spinner, or the quiet status.
     if let Some(error) = app.error() {
         spans.push(Span::styled(
-            format!("✗ {error}"),
+            format!("   ✗ {error}"),
             Style::default().fg(Color::Red),
+        ));
+    } else if app.request_in_flight() {
+        spans.push(Span::styled(
+            format!("   {} {}…", spinner_glyph(app), app.request_label()),
+            Style::default().fg(ACCENT),
         ));
     } else {
         spans.push(Span::styled(
-            app.status().to_string(),
+            format!("   {}", app.status()),
             Style::default().fg(MUTED),
         ));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The spinner glyph for the current animation frame.
+fn spinner_glyph(app: &App) -> &'static str {
+    SPINNER_FRAMES[app.spinner_frame() % SPINNER_FRAMES.len()]
 }
 
 /// The "you are here" line: the tenant root followed by the path of the folder
@@ -203,7 +227,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 
     if app.loading() && app.rows().is_empty() {
         frame.render_widget(
-            Paragraph::new("  Loading folder tree...").block(block),
+            Paragraph::new(format!("  {} Loading folder tree...", spinner_glyph(app))).block(block),
             area,
         );
         return;
@@ -292,10 +316,12 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let focused = app.focus() == Focus::Assets;
     let total = app.assets().len();
-    let mut title = format!(" Assets: {} ", app.active_folder_path());
+    // ` Assets /Ralph · 1 / 35 ` — the folder whose assets are shown, then the
+    // cursor position, matching the tree title's ` Folders 1 / 211 ` shape.
+    let mut title = format!(" Assets {} ", app.active_folder_path());
     if total > 0 {
         title = format!(
-            " Assets: {}  {} / {} ",
+            " Assets {} · {} / {} ",
             app.active_folder_path(),
             app.asset_cursor() + 1,
             total
@@ -307,7 +333,10 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
         .border_style(pane_border(focused));
 
     if app.assets_loading() {
-        frame.render_widget(Paragraph::new("  Loading assets...").block(block), area);
+        frame.render_widget(
+            Paragraph::new(format!("  {} Loading assets...", spinner_glyph(app))).block(block),
+            area,
+        );
         return;
     }
     if app.assets().is_empty() {
@@ -320,7 +349,8 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // is narrower than that, the grid scrolls horizontally instead of squeezing
     // the columns; `h_overflow` is how far it can scroll.
     let spacing = SortColumn::ALL.len() as u16 - 1;
-    let fixed_width = TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + spacing;
+    let fixed_width =
+        ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + UUID_WIDTH + spacing;
     let natural_width = MIN_NAME_WIDTH + fixed_width;
     let h_overflow = natural_width.saturating_sub(inner.width);
     let h_scroll = app.asset_h_scroll().min(h_overflow);
@@ -358,15 +388,14 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
         .assets()
         .iter()
         .map(|asset| {
-            // Name cell: the assembly icon, then the name.
-            let mut name_spans = vec![];
-            if asset.is_assembly {
-                name_spans.push(Span::styled("⚙ ", Style::default().fg(Color::Magenta)));
-            }
-            name_spans.push(Span::raw(asset.name.clone()));
-
             Row::new(vec![
-                Cell::new(Line::from(name_spans)),
+                // Name: the frozen identifier column — plain text, no badge.
+                Cell::new(asset.name.clone()),
+                // Assembly: the gear badge lives here now, not in the name.
+                Cell::new(Span::styled(
+                    if asset.is_assembly { "⚙" } else { "" },
+                    Style::default().fg(Color::Magenta),
+                )),
                 Cell::new(asset.extension.clone().unwrap_or_default()),
                 Cell::new(Span::styled(
                     asset.status.clone(),
@@ -374,16 +403,19 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
                 )),
                 Cell::new(format_date(asset.created_at.as_deref())),
                 Cell::new(format_date(asset.updated_at.as_deref())),
+                Cell::new(asset.uuid.clone()),
             ])
         })
         .collect();
 
     let widths = [
-        Constraint::Min(MIN_NAME_WIDTH), // Name: whatever is left
+        Constraint::Min(MIN_NAME_WIDTH), // Name: frozen, whatever is left
+        Constraint::Length(ASSEMBLY_WIDTH),
         Constraint::Length(TYPE_WIDTH),
         Constraint::Length(STATUS_WIDTH),
         Constraint::Length(DATE_WIDTH),
         Constraint::Length(DATE_WIDTH),
+        Constraint::Length(UUID_WIDTH),
     ];
 
     // The table state is kept across frames (ui.asset_table) so its scroll
@@ -399,16 +431,24 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 
     if h_overflow > 0 {
         // The grid is wider than the pane: render it at its natural width into
-        // a scratch buffer, then copy the visible window — shifted by the
-        // scroll offset — into the frame.
+        // a scratch buffer, then copy the visible window into the frame. The
+        // Name column (plus the gap after it) is copied from the unscrolled
+        // position, so it stays frozen at the left edge while every column to
+        // its right shifts with `h_scroll` — the row stays identifiable no
+        // matter how far the grid is scrolled.
         let natural = Rect::new(0, 0, natural_width, table_area.height);
         let mut scratch = Buffer::empty(natural);
         table.render(natural, &mut scratch, &mut ui.asset_table);
         let dest = frame.buffer_mut();
         for row in 0..table_area.height {
             for col in 0..table_area.width {
+                let src_x = if col <= MIN_NAME_WIDTH {
+                    col
+                } else {
+                    h_scroll + col
+                };
                 if let (Some(src), Some(cell)) = (
-                    scratch.cell((h_scroll + col, row)),
+                    scratch.cell((src_x, row)),
                     dest.cell_mut((table_area.x + col, table_area.y + row)),
                 ) {
                     *cell = src.clone();
@@ -453,15 +493,46 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hints = match app.focus() {
-        Focus::Tree => {
-            "j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab switch pane · r refresh · q quit"
-        }
-        Focus::Assets => {
-            "j/k move · ←/→ scroll · s sort · S reverse · PgUp/PgDn page · Tab switch pane · r refresh · q quit"
-        }
+    // (key, action) pairs: the key wears the bold, the action stays quiet, and
+    // a dim middot separates the pairs — the hints read at a glance instead of
+    // as one grey run of text.
+    let hints: &[(&str, &str)] = match app.focus() {
+        Focus::Tree => &[
+            ("j/k", "move"),
+            ("PgUp/PgDn", "page"),
+            ("l/Enter", "open"),
+            ("h", "collapse"),
+            ("Tab", "switch pane"),
+            ("r", "refresh"),
+            ("q", "quit"),
+        ],
+        Focus::Assets => &[
+            ("j/k", "move"),
+            ("←/→", "scroll"),
+            ("s", "sort"),
+            ("S", "reverse"),
+            ("PgUp/PgDn", "page"),
+            ("Tab", "switch pane"),
+            ("r", "refresh"),
+            ("q", "quit"),
+        ],
     };
-    frame.render_widget(Paragraph::new(format!(" {hints} ")), area);
+
+    let mut spans = vec![Span::raw(" ")];
+    for (index, (key, action)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+        }
+        spans.push(Span::styled(
+            *key,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(*action, Style::default().fg(MUTED)));
+    }
+    spans.push(Span::raw(" "));
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// The focused pane wears the accent; the other one fades back (the way

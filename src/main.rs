@@ -84,6 +84,10 @@ fn event_loop(
             app.set_page_size(ui::page_size(height));
         }
 
+        // Advance the activity spinner so the dots keep moving while a request
+        // is in flight (the loop redraws every ~50 ms regardless).
+        app.tick_spinner();
+
         terminal.draw(|frame| ui::render(frame, app, &mut ui_state))?;
 
         // Fold in any API results that arrived since the last frame.

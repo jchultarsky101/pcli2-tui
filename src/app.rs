@@ -45,11 +45,15 @@ pub struct TreeRow {
 }
 
 /// One row in the asset grid. The fields mirror the grid's columns
-/// (Name · Type · Status · Created · Updated) so sorting and rendering
-/// read the same shape.
+/// (Name · Assembly · Type · Status · Created · Updated · UUID) so sorting and
+/// rendering read the same shape.
 #[derive(Debug, Clone)]
 pub struct AssetRow {
     pub name: String,
+    /// The asset's UUID, hyphenated lowercase (`"0d9ff1e6-…"`). The stable
+    /// identifier of the asset, shown in the UUID column and sortable.
+    pub uuid: String,
+    pub is_assembly: bool,
     /// The file extension (the part of the name after the last dot), e.g.
     /// `"glb"`. The API's own `file_type` is near-constant (`"model"`), so the
     /// extension from the name is the useful "type".
@@ -60,7 +64,6 @@ pub struct AssetRow {
     pub created_at: Option<String>,
     /// Last-update timestamp, ISO 8601.
     pub updated_at: Option<String>,
-    pub is_assembly: bool,
 }
 
 /// A column of the asset grid that can be sorted on.
@@ -68,20 +71,26 @@ pub struct AssetRow {
 pub enum SortColumn {
     #[default]
     Name,
+    Assembly,
     Type,
     Status,
     Created,
     Updated,
+    Uuid,
 }
 
 impl SortColumn {
-    /// The sortable columns, in the order `s` cycles through them.
-    pub const ALL: [SortColumn; 5] = [
+    /// The sortable columns, in the order `s` cycles through them. This is also
+    /// the grid's left-to-right column order (the renderer and the sorter read
+    /// the same shape).
+    pub const ALL: [SortColumn; 7] = [
         SortColumn::Name,
+        SortColumn::Assembly,
         SortColumn::Type,
         SortColumn::Status,
         SortColumn::Created,
         SortColumn::Updated,
+        SortColumn::Uuid,
     ];
 
     /// The next column in the cycle (wraps around).
@@ -94,10 +103,12 @@ impl SortColumn {
     pub fn label(self) -> &'static str {
         match self {
             SortColumn::Name => "Name",
+            SortColumn::Assembly => "Assembly",
             SortColumn::Type => "Type",
             SortColumn::Status => "Status",
             SortColumn::Created => "Created",
             SortColumn::Updated => "Updated",
+            SortColumn::Uuid => "UUID",
         }
     }
 }
@@ -160,6 +171,15 @@ pub struct App {
     error: Option<String>,
     /// True until the first folder tree has arrived.
     loading: bool,
+    /// True while an API request is in flight — from the moment a command is
+    /// sent until the matching response is folded in. Drives the header
+    /// activity spinner.
+    request_in_flight: bool,
+    /// What the in-flight request is, shown beside the spinner ("Connecting",
+    /// "Refreshing tree", "Loading assets").
+    request_label: String,
+    /// The spinner's animation frame, advanced by the event loop each tick.
+    spinner_frame: usize,
 
     pub should_quit: bool,
 }
@@ -185,6 +205,9 @@ impl App {
             status: "Connecting to Physna...".to_string(),
             error: None,
             loading: true,
+            request_in_flight: true,
+            request_label: "Connecting".to_string(),
+            spinner_frame: 0,
             should_quit: false,
         }
     }
@@ -257,6 +280,27 @@ impl App {
         self.error.as_deref()
     }
 
+    /// True while an API request is in flight (drives the header spinner).
+    pub fn request_in_flight(&self) -> bool {
+        self.request_in_flight
+    }
+
+    /// What the in-flight request is, for the spinner's label.
+    pub fn request_label(&self) -> &str {
+        &self.request_label
+    }
+
+    /// The spinner's current animation frame.
+    pub fn spinner_frame(&self) -> usize {
+        self.spinner_frame
+    }
+
+    /// Advance the spinner animation. The event loop calls this each tick so
+    /// the dots keep moving while a request is in flight.
+    pub fn tick_spinner(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+    }
+
     /// The canonical path of the folder whose assets are shown, with the leading
     /// slash that Physna paths use (`FolderHierarchy` returns it without one).
     pub fn active_folder_path(&self) -> String {
@@ -325,6 +369,8 @@ impl App {
             KeyCode::Char('r') => {
                 let _ = cmd_tx.send(ApiCommand::RefreshTree);
                 self.status = "Refreshing folder tree...".to_string();
+                self.request_in_flight = true;
+                self.request_label = "Refreshing tree".to_string();
                 return false;
             }
             _ => {}
@@ -421,6 +467,8 @@ impl App {
         self.asset_cursor = 0;
         self.asset_h_scroll = 0;
         self.status = "Loading assets...".to_string();
+        self.request_in_flight = true;
+        self.request_label = "Loading assets".to_string();
         let _ = cmd_tx.send(ApiCommand::ListAssets(uuid));
     }
 
@@ -454,6 +502,7 @@ impl App {
                 self.hierarchy = Some(hierarchy);
                 self.rebuild_rows();
                 self.loading = false;
+                self.request_in_flight = false;
                 self.error = None;
                 self.status = format!("{} top-level folders", self.count_roots());
             }
@@ -465,6 +514,7 @@ impl App {
                     self.assets_loading = false;
                     self.asset_cursor = 0;
                     self.asset_h_scroll = 0;
+                    self.request_in_flight = false;
                     self.error = None;
                     self.status = format!("{} assets", self.assets.len());
                 }
@@ -474,6 +524,7 @@ impl App {
                 self.status = message;
                 self.loading = false;
                 self.assets_loading = false;
+                self.request_in_flight = false;
             }
         }
     }
@@ -503,10 +554,12 @@ impl App {
         self.assets.sort_by(|a, b| {
             let primary = match column {
                 SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortColumn::Assembly => a.is_assembly.cmp(&b.is_assembly),
                 SortColumn::Type => a.extension.cmp(&b.extension),
                 SortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
                 SortColumn::Created => a.created_at.cmp(&b.created_at),
                 SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
+                SortColumn::Uuid => a.uuid.cmp(&b.uuid),
             };
             let tiebreak = a.name.to_lowercase().cmp(&b.name.to_lowercase());
             let order = primary.then(tiebreak);
@@ -785,11 +838,12 @@ mod tests {
     fn asset(name: &str) -> AssetRow {
         AssetRow {
             name: name.to_string(),
+            uuid: String::new(),
+            is_assembly: false,
             extension: None,
             status: "finished".to_string(),
             created_at: None,
             updated_at: None,
-            is_assembly: false,
         }
     }
 
@@ -813,11 +867,13 @@ mod tests {
 
         assert_eq!(app.sort_column(), SortColumn::Name);
         app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.sort_column(), SortColumn::Assembly);
+        app.handle_key(key(KeyCode::Char('s')), &tx);
         assert_eq!(app.sort_column(), SortColumn::Type);
         app.handle_key(key(KeyCode::Char('s')), &tx);
         assert_eq!(app.sort_column(), SortColumn::Status);
-        // Wraps around after Updated.
-        app.sort_column = SortColumn::Updated;
+        // Wraps around after Uuid.
+        app.sort_column = SortColumn::Uuid;
         app.handle_key(key(KeyCode::Char('s')), &tx);
         assert_eq!(app.sort_column(), SortColumn::Name);
 
@@ -871,11 +927,66 @@ mod tests {
     }
 
     #[test]
+    fn sort_orders_by_assembly_and_uuid() {
+        let mut app = loaded_app();
+        let mut rows = vec![asset("b"), asset("a"), asset("c")];
+        rows[0].is_assembly = true;
+        rows[0].uuid = "00000000-0000-0000-0000-000000000003".into();
+        rows[1].uuid = "00000000-0000-0000-0000-000000000001".into();
+        rows[2].uuid = "00000000-0000-0000-0000-000000000002".into();
+        app.assets = rows;
+
+        // By assembly ascending: the non-assembly rows (false) sort before the
+        // assembly (true); the two false rows tie-break on name (a before c).
+        app.sort_column = SortColumn::Assembly;
+        app.sort_desc = false;
+        app.sort_assets();
+        assert!(!app.assets()[0].is_assembly);
+        assert!(!app.assets()[1].is_assembly);
+        assert!(app.assets()[2].is_assembly);
+
+        // By uuid ascending: the …0001 uuid sorts first.
+        app.sort_column = SortColumn::Uuid;
+        app.sort_desc = false;
+        app.sort_assets();
+        assert_eq!(app.assets()[0].uuid, "00000000-0000-0000-0000-000000000001");
+    }
+
+    #[test]
     fn file_extension_is_the_part_after_the_last_dot() {
         assert_eq!(file_extension("rivet_medium.glb").as_deref(), Some("glb"));
         assert_eq!(file_extension("archive.tar.gz").as_deref(), Some("gz"));
         assert_eq!(file_extension("no_extension"), None);
         assert_eq!(file_extension("trailing."), None);
+    }
+
+    #[test]
+    fn spinner_tracks_the_request_in_flight() {
+        // A fresh app is connecting: the spinner runs from the first frame.
+        let mut app = App::new();
+        assert!(app.request_in_flight());
+        assert_eq!(app.request_label(), "Connecting");
+
+        // The first tree arrival clears it.
+        let (hierarchy, _) = build_fixture();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        assert!(!app.request_in_flight());
+
+        // `r` sends a refresh: the spinner runs again, with its own label.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        assert!(app.request_in_flight());
+        assert_eq!(app.request_label(), "Refreshing tree");
+
+        // Ticking advances the animation frame (the header spinner reads it).
+        let frame = app.spinner_frame();
+        app.tick_spinner();
+        assert_eq!(app.spinner_frame(), frame.wrapping_add(1));
+
+        // The refreshed tree clears it again.
+        let (hierarchy, _) = build_fixture();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        assert!(!app.request_in_flight());
     }
 
     #[test]

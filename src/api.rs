@@ -133,11 +133,12 @@ pub async fn api_worker(
                             .iter()
                             .map(|asset| AssetRow {
                                 name: asset.name(),
+                                uuid: asset.uuid().to_string(),
+                                is_assembly: asset.is_assembly(),
                                 extension: crate::app::file_extension(&asset.name()),
                                 status: asset.normalized_processing_status(),
                                 created_at: asset.created_at().cloned(),
                                 updated_at: asset.updated_at().cloned(),
-                                is_assembly: asset.is_assembly(),
                             })
                             .collect();
                         let _ = result_tx.send(UiMsg::AssetsLoaded { folder, rows });
