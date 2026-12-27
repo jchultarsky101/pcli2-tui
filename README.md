@@ -70,6 +70,8 @@ logged in with `pcli2`, the TUI just works.
 - Geometric part-to-part search: `m` asks for a similarity threshold (pre-filled
   with 80), and the tenant's parts that match the selected asset at least that
   closely open in the results window with a Similarity column.
+- Resizable panes: `[`/`]` move the divider between the folder tree and the
+  asset grid.
 - Processing status is colour-coded by meaning — finished green, in-flight
   yellow, error red — and assemblies carry a `⚙` icon.
 - Mouse support: click to focus a pane and select a row, the wheel scrolls the
@@ -124,6 +126,7 @@ assets.
 | `d`            | Open the details popup for the selected asset |
 | `y`            | Copy the details popup's fields to the clipboard (while it is open) |
 | `m`            | Open the similarity threshold box (geometric search) |
+| `[` / `]`      | Shrink / grow the folder tree (move the pane divider) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
 | `q` / `Ctrl-c` | Quit                                    |

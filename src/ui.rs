@@ -92,7 +92,7 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     render_header(frame, app, areas[0]);
     render_breadcrumb(frame, app, areas[1]);
 
-    let (tree_area, assets_area) = pane_areas(frame.area());
+    let (tree_area, assets_area) = pane_areas(frame.area(), app.tree_percent());
     render_tree(frame, app, tree_area, state);
     render_assets(frame, app, assets_area, state);
     render_footer(frame, app, areas[3]);
@@ -115,10 +115,11 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     }
 }
 
-/// The two pane rectangles for a terminal area. Shared by the renderer and the
-/// mouse hit-testing in [`crate::app`], so a click lands where the panes are
+/// The two pane rectangles for a terminal area, with the folder tree taking
+/// `tree_percent` of the row's width. Shared by the renderer and the mouse
+/// hit-testing in [`crate::app`], so a click lands where the panes are
 /// actually drawn.
-pub fn pane_areas(area: Rect) -> (Rect, Rect) {
+pub fn pane_areas(area: Rect, tree_percent: u16) -> (Rect, Rect) {
     let rows = Layout::vertical([
         Constraint::Length(1), // header
         Constraint::Length(1), // breadcrumb
@@ -126,8 +127,8 @@ pub fn pane_areas(area: Rect) -> (Rect, Rect) {
         Constraint::Length(1), // footer
     ])
     .split(area);
-    let panes =
-        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).split(rows[2]);
+    let panes = Layout::horizontal([Constraint::Percentage(tree_percent), Constraint::Min(0)])
+        .split(rows[2]);
     (panes[0], panes[1])
 }
 
@@ -1162,6 +1163,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("l/Enter", "open"),
                 ("h", "collapse"),
                 ("Tab", "switch pane"),
+                ("[ ]", "resize"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -1173,6 +1175,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("S", "reverse"),
                 ("PgUp/PgDn", "page"),
                 ("Tab", "switch pane"),
+                ("[ ]", "resize"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -1693,5 +1696,28 @@ mod tests {
         assert!(screen.contains("87.5%"));
         // The text window's query title is gone.
         assert!(!screen.contains("Search \""));
+    }
+
+    #[test]
+    fn pane_areas_gives_the_tree_its_percent() {
+        let area = Rect::new(0, 0, 100, 24);
+        // The default split: the tree takes 40 of the pane row's 100 columns.
+        let (tree, assets) = pane_areas(area, 40);
+        assert_eq!(tree.width, 40);
+        assert_eq!(assets.width, 60);
+        // The divider moves: 70/30, and the panes still share the same rows.
+        let (tree, assets) = pane_areas(area, 70);
+        assert_eq!(tree.width, 70);
+        assert_eq!(assets.width, 30);
+        assert_eq!(tree.y, assets.y);
+        assert_eq!(tree.height, assets.height);
+    }
+
+    #[test]
+    fn the_footer_offers_the_resize_keys() {
+        let app = App::new();
+        let screen = screen_sized(&app, 160, 24);
+        // Both panes hint at the divider's keys.
+        assert!(screen.contains("[ ] resize"));
     }
 }

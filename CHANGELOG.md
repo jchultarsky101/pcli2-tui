@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results window — the search grid plus a Similarity column, titled with what
   the matches are similar *to*. `r` runs it again, and a failed geometric
   search opens the error overlay and retries like a text search does.
+- Resizable panes: `[`/`]` move the divider between the folder tree and the
+  asset grid one step at a time (10%–90%, neither pane squeezed out). Mouse
+  hit-testing follows the divider, so clicks keep landing where the panes are
+  drawn.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

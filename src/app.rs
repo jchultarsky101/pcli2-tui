@@ -21,6 +21,14 @@ use crate::ui::{UiState, asset_row_at, pane_areas, tree_row_at};
 const WHEEL_STEP: usize = 3;
 /// How many columns `←`/`→` (or a touchpad swipe) scroll the asset grid.
 const H_SCROLL_STEP: u16 = 4;
+/// The folder tree's share of the pane row, in percent: the divider `[`/`]`
+/// moves. The asset pane takes whatever is left.
+const DEFAULT_TREE_PERCENT: u16 = 40;
+/// The bounds the divider moves within — neither pane is ever squeezed out.
+const MIN_TREE_PERCENT: u16 = 10;
+const MAX_TREE_PERCENT: u16 = 90;
+/// How far one `[`/`]` press moves the divider, in percent.
+const TREE_RESIZE_STEP: u16 = 5;
 
 /// The last failure, kept until a success of the same operation clears it.
 /// The header shows a chip for it and `e` opens the full overlay.
@@ -264,6 +272,10 @@ pub struct App {
 
     focus: Focus,
 
+    /// The folder tree's share of the pane row, in percent. `[`/`]` move the
+    /// divider; the asset pane takes whatever is left.
+    tree_percent: u16,
+
     /// Assets of the selected folder.
     assets: Vec<AssetRow>,
     /// The column the assets are currently sorted by, and whether that sort is
@@ -362,6 +374,7 @@ impl App {
             rows: Vec::new(),
             cursor: 0,
             focus: Focus::Tree,
+            tree_percent: DEFAULT_TREE_PERCENT,
             assets: Vec::new(),
             sort_column: SortColumn::default(),
             sort_desc: false,
@@ -409,6 +422,11 @@ impl App {
 
     pub fn focus(&self) -> Focus {
         self.focus
+    }
+
+    /// The folder tree's share of the pane row, in percent.
+    pub fn tree_percent(&self) -> u16 {
+        self.tree_percent
     }
 
     pub fn assets(&self) -> &[AssetRow] {
@@ -765,6 +783,18 @@ impl App {
             // the same asset context as `d`.
             KeyCode::Char('m') => {
                 self.open_geo_input();
+                return false;
+            }
+            // `[`/`]` move the divider between the two panes: `[` shrinks the
+            // folder tree, `]` grows it. The bounds keep neither pane squeezed
+            // out; the change is visible, so no status line is needed.
+            KeyCode::Char('[') => {
+                self.tree_percent = self.tree_percent.saturating_sub(TREE_RESIZE_STEP);
+                self.tree_percent = self.tree_percent.max(MIN_TREE_PERCENT);
+                return false;
+            }
+            KeyCode::Char(']') => {
+                self.tree_percent = (self.tree_percent + TREE_RESIZE_STEP).min(MAX_TREE_PERCENT);
                 return false;
             }
             _ => {}
@@ -1374,7 +1404,7 @@ impl App {
         {
             return;
         }
-        let (tree_area, assets_area) = pane_areas(area);
+        let (tree_area, assets_area) = pane_areas(area, self.tree_percent);
         let position = Position {
             x: mouse.column,
             y: mouse.row,
@@ -1905,7 +1935,7 @@ mod tests {
     fn mouse_click_focuses_the_pane_and_selects_a_row() {
         let mut app = loaded_app();
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, assets_area) = pane_areas(area);
+        let (tree_area, assets_area) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
         app.assets = vec![asset("a"), asset("b"), asset("c")];
 
@@ -1935,10 +1965,81 @@ mod tests {
     }
 
     #[test]
+    fn the_bracket_keys_move_the_divider_and_stop_at_the_bounds() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // The divider starts at the default split.
+        assert_eq!(app.tree_percent(), DEFAULT_TREE_PERCENT);
+
+        // `[` shrinks the tree, `]` grows it, one step at a time.
+        app.handle_key(key(KeyCode::Char('[')), &tx);
+        assert_eq!(app.tree_percent(), DEFAULT_TREE_PERCENT - TREE_RESIZE_STEP);
+        app.handle_key(key(KeyCode::Char(']')), &tx);
+        app.handle_key(key(KeyCode::Char(']')), &tx);
+        assert_eq!(app.tree_percent(), DEFAULT_TREE_PERCENT + TREE_RESIZE_STEP);
+
+        // Neither pane is ever squeezed out: the bounds hold no matter how
+        // many presses come in.
+        for _ in 0..50 {
+            app.handle_key(key(KeyCode::Char('[')), &tx);
+        }
+        assert_eq!(app.tree_percent(), MIN_TREE_PERCENT);
+        for _ in 0..50 {
+            app.handle_key(key(KeyCode::Char(']')), &tx);
+        }
+        assert_eq!(app.tree_percent(), MAX_TREE_PERCENT);
+    }
+
+    #[test]
+    fn the_divider_moves_where_the_clicks_land() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let ui = UiState::default();
+        app.assets = vec![asset("a"), asset("b")];
+
+        // Shrink the tree to its bound, so a click just right of the tree's
+        // edge lands in the asset pane rather than the tree's.
+        for _ in 0..50 {
+            app.handle_key(key(KeyCode::Char('[')), &tx);
+        }
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        let click_x = tree_area.x + tree_area.width + 1;
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                click_x,
+                tree_area.y + 2,
+            ),
+            area,
+            &ui,
+        );
+        assert_eq!(app.focus(), Focus::Assets);
+
+        // Grow it back to the bound: the same column is now tree territory.
+        for _ in 0..50 {
+            app.handle_key(key(KeyCode::Char(']')), &tx);
+        }
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        app.focus = Focus::Assets; // reset, so the click must move the focus
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                click_x,
+                tree_area.y + 2,
+            ),
+            area,
+            &ui,
+        );
+        assert_eq!(app.focus(), Focus::Tree);
+    }
+
+    #[test]
     fn mouse_click_on_a_scrolled_list_selects_the_visible_row() {
         let mut app = loaded_app();
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         // The list is scrolled so the first visible row is index 2 (as if the
         // user had wheeled down). A click on the first visible screen row must
         // select index 2, not index 0.
@@ -1957,7 +2058,7 @@ mod tests {
     fn mouse_wheel_scrolls_the_pane_under_the_pointer() {
         let mut app = loaded_app();
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
 
         // Rows are /, alpha, mid, zeta (4 rows): one notch down, then up.
@@ -2216,7 +2317,7 @@ mod tests {
             message: "down".to_string(),
         });
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
 
         // A click and a wheel both do nothing while the overlay is open.
@@ -2354,7 +2455,7 @@ mod tests {
         let mut app = loaded_app();
         let (tx, _rx) = mpsc::unbounded_channel();
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
 
         // The results window is modal: a click underneath does nothing.
@@ -2515,7 +2616,7 @@ mod tests {
         app.assets = vec![asset("a"), asset("b")];
         app.handle_key(key(KeyCode::Char('d')), &tx);
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
 
         // A click underneath does nothing while the popup is open.
@@ -2740,7 +2841,7 @@ mod tests {
         app.assets = vec![geo_asset("rivet")];
         app.handle_key(key(KeyCode::Char('m')), &tx);
         let area = Rect::new(0, 0, 120, 40);
-        let (tree_area, _) = pane_areas(area);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
 
         let cursor = app.cursor();
