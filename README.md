@@ -59,6 +59,10 @@ logged in with `pcli2`, the TUI just works.
   whole message (never truncated), and offers `esc` to dismiss and `r` to
   retry. Dismissing leaves a header chip (`e` reopens it), and a startup
   failure is retryable — a network blip recovers without restarting the TUI.
+- Tenant-wide text search: `/` opens a floating input box, Enter searches the
+  whole tenant, and the matches open in a floating results window — a grid like
+  the folder's asset list, with the folder path each match lives in. `r` runs
+  the query again, `esc` closes the window.
 - Processing status is colour-coded by meaning — finished green, in-flight
   yellow, error red — and assemblies carry a `⚙` icon.
 - Mouse support: click to focus a pane and select a row, the wheel scrolls the
@@ -109,6 +113,7 @@ assets.
 | `s`            | Cycle the asset grid's sort column (asset pane) |
 | `S`            | Reverse the sort direction (asset pane)  |
 | `Tab` / `Shift+Tab` | Switch between the folder and asset panes |
+| `/`            | Open the search input box (search the whole tenant) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
 | `q` / `Ctrl-c` | Quit                                    |

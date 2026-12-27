@@ -12,10 +12,15 @@ use uuid::Uuid;
 use pcli2::configuration::Configuration;
 use pcli2::folder_cache::FolderCache;
 use pcli2::folder_hierarchy::FolderHierarchy;
+use pcli2::model::Asset;
 use pcli2::param_utils::resolve_tenant_by_uuid;
 use pcli2::physna_v3::{PhysnaApiClient, TryDefault};
 
-use crate::app::AssetRow;
+use crate::app::{AssetRow, SearchRow};
+
+/// How many matches a search collects at most — the CLI's own default. The
+/// results window says `(more)` when the limit cut the set short.
+const SEARCH_LIMIT: usize = 100;
 
 /// A request from the UI thread to the worker.
 #[derive(Debug)]
@@ -24,6 +29,8 @@ pub enum ApiCommand {
     RefreshTree,
     /// List the assets of a folder. `None` is the tenant root.
     ListAssets(Option<Uuid>),
+    /// Text-search the whole tenant for assets matching `query`.
+    Search { query: String },
 }
 
 /// What failed. The UI uses this to name the failure ("Listing assets
@@ -38,6 +45,8 @@ pub enum ErrorOperation {
     RefreshingTree,
     /// An asset listing failed.
     ListingAssets,
+    /// A text search failed.
+    Searching,
 }
 
 impl ErrorOperation {
@@ -48,6 +57,7 @@ impl ErrorOperation {
             ErrorOperation::LoadingTree => "Loading tree",
             ErrorOperation::RefreshingTree => "Refreshing tree",
             ErrorOperation::ListingAssets => "Listing assets",
+            ErrorOperation::Searching => "Searching",
         }
     }
 
@@ -75,6 +85,15 @@ pub enum UiMsg {
     AssetsLoaded {
         folder: Option<Uuid>,
         rows: Vec<AssetRow>,
+    },
+    /// The search results are ready, in the API's relevance order. `query`
+    /// echoes the request so the UI can discard a result that no longer
+    /// matches the query on screen. `truncated` is true when the limit cut
+    /// the result set short (more matches were available from the endpoint).
+    SearchResults {
+        query: String,
+        rows: Vec<SearchRow>,
+        truncated: bool,
     },
     /// A failure, with the operation that failed and a message fit to show the
     /// user. The UI names the failure, offers a retry, and marks the pane.
@@ -249,6 +268,47 @@ async fn command_loop(
                         let _ = result_tx.send(UiMsg::Error {
                             operation: ErrorOperation::ListingAssets,
                             message: format!("Could not list assets: {e}"),
+                        });
+                    }
+                }
+            }
+            ApiCommand::Search { query } => {
+                // The query goes through as typed; the CLI's quote-wrapping is
+                // its own exact-match convention, not part of the API's
+                // contract.
+                let outcome = client.text_search(&tenant_uuid, &query, SEARCH_LIMIT).await;
+                match outcome {
+                    Ok((response, truncated)) => {
+                        // Each match carries an AssetResponse; the same
+                        // conversion the folder listing relies on maps it onto
+                        // the fields the grid shows (name from the path, state
+                        // as the processing status, and so on).
+                        let rows: Vec<SearchRow> = response
+                            .matches
+                            .iter()
+                            .map(|text_match| {
+                                let asset: Asset = (&text_match.asset).into();
+                                let name = asset.name();
+                                SearchRow {
+                                    name: name.clone(),
+                                    path: asset.path(),
+                                    is_assembly: asset.is_assembly(),
+                                    extension: crate::app::file_extension(&name),
+                                    status: asset.normalized_processing_status(),
+                                    updated_at: asset.updated_at().cloned(),
+                                }
+                            })
+                            .collect();
+                        let _ = result_tx.send(UiMsg::SearchResults {
+                            query,
+                            rows,
+                            truncated,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::Searching,
+                            message: format!("Could not search the tenant: {e}"),
                         });
                     }
                 }

@@ -76,6 +76,22 @@ pub struct AssetRow {
     pub updated_at: Option<String>,
 }
 
+/// One row in the search results grid. The same shape as [`AssetRow`] for the
+/// columns the search grid shares (Name · Assembly · Type · Status · Updated),
+/// plus the asset's path — search is tenant-wide, so where the match lives is
+/// context the folder grid never needed.
+#[derive(Debug, Clone)]
+pub struct SearchRow {
+    pub name: String,
+    /// The asset's full path, e.g. `/0_WEBINAR_DEMO/rivet.glb`.
+    pub path: String,
+    pub is_assembly: bool,
+    pub extension: Option<String>,
+    pub status: String,
+    /// Last-update timestamp, ISO 8601.
+    pub updated_at: Option<String>,
+}
+
 /// A column of the asset grid that can be sorted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortColumn {
@@ -170,6 +186,31 @@ pub struct App {
     /// bound (zero) is enforced here.
     asset_h_scroll: u16,
 
+    /// True while the search input box is open (`/`). While it is open every
+    /// key types into the query, so the global and pane keys stay frozen.
+    search_input: bool,
+    /// The text being typed into the search input box.
+    search_text: String,
+    /// True while the search results window is open. The window is modal over
+    /// the folder view: it takes every key except quit and the ones that act
+    /// on it.
+    search_results: bool,
+    /// The query the results window shows. `r` re-runs it; a result whose
+    /// echoed query differs is discarded when it arrives.
+    search_query: String,
+    /// The rows of the results window, in the API's relevance order.
+    search_rows: Vec<SearchRow>,
+    /// True when the limit cut the result set short (more matches exist).
+    search_truncated: bool,
+    /// Index into `search_rows`.
+    search_cursor: usize,
+    /// Horizontal scroll offset of the results grid, in columns (the grid can
+    /// be wider than the window; the Name column stays frozen, as in the
+    /// folder grid).
+    search_h_scroll: u16,
+    /// True while a search request is in flight.
+    search_loading: bool,
+
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
     page_size: usize,
@@ -214,6 +255,15 @@ impl App {
             assets_loading: false,
             asset_cursor: 0,
             asset_h_scroll: 0,
+            search_input: false,
+            search_text: String::new(),
+            search_results: false,
+            search_query: String::new(),
+            search_rows: Vec::new(),
+            search_truncated: false,
+            search_cursor: 0,
+            search_h_scroll: 0,
+            search_loading: false,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -261,6 +311,66 @@ impl App {
     /// here; the offset resets whenever a different folder's assets load.
     pub fn scroll_assets_h(&mut self, delta: i32) {
         self.asset_h_scroll = (self.asset_h_scroll as i32 + delta).max(0) as u16;
+    }
+
+    /// True while the search input box is open (`/`).
+    pub fn search_input_open(&self) -> bool {
+        self.search_input
+    }
+
+    /// The text being typed into the search input box.
+    pub fn search_text(&self) -> &str {
+        &self.search_text
+    }
+
+    /// True while the search results window is open.
+    pub fn search_results_open(&self) -> bool {
+        self.search_results
+    }
+
+    /// The query the results window shows.
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// The rows of the results window, in relevance order.
+    pub fn search_rows(&self) -> &[SearchRow] {
+        &self.search_rows
+    }
+
+    /// True when the limit cut the result set short (more matches exist).
+    pub fn search_truncated(&self) -> bool {
+        self.search_truncated
+    }
+
+    /// Index into the results rows.
+    pub fn search_cursor(&self) -> usize {
+        self.search_cursor
+    }
+
+    /// The horizontal scroll offset of the results grid, in columns.
+    pub fn search_h_scroll(&self) -> u16 {
+        self.search_h_scroll
+    }
+
+    /// Scroll the results grid horizontally by `delta` columns (`←`/`→`). The
+    /// renderer clamps the offset to the grid's actual overflow, so only the
+    /// lower bound (zero) is enforced here.
+    pub fn scroll_search_h(&mut self, delta: i32) {
+        self.search_h_scroll = (self.search_h_scroll as i32 + delta).max(0) as u16;
+    }
+
+    /// True while a search request is in flight.
+    pub fn search_loading(&self) -> bool {
+        self.search_loading
+    }
+
+    /// True when the last failure was a search — the results window uses this
+    /// to say "search failed" instead of pretending to have no matches.
+    pub fn search_load_failed(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|e| e.operation == ErrorOperation::Searching)
     }
 
     /// The column the asset grid is sorted by, and whether it is descending.
@@ -420,6 +530,18 @@ impl App {
             return false;
         }
 
+        // The search input box is modal over the folder view: every key types
+        // into the query except the ones that act on it (Enter, Esc, Ctrl-c).
+        if self.search_input {
+            return self.handle_search_input_key(key, cmd_tx);
+        }
+
+        // The search results window is modal over the folder view: it takes
+        // every key except quit and the ones that act on it.
+        if self.search_results {
+            return self.handle_search_results_key(key, cmd_tx);
+        }
+
         // Global keys first.
         match key.code {
             KeyCode::Char('q') => {
@@ -438,6 +560,12 @@ impl App {
             // failure.
             KeyCode::Char('e') if self.error.is_some() => {
                 self.error_overlay = true;
+                return false;
+            }
+            // `/` opens the search input box, from either pane.
+            KeyCode::Char('/') => {
+                self.search_input = true;
+                self.search_text.clear();
                 return false;
             }
             _ => {}
@@ -461,6 +589,11 @@ impl App {
                 // Re-list the folder that is open (None = the tenant root).
                 let _ = cmd_tx.send(ApiCommand::ListAssets(self.assets_folder.flatten()));
             }
+            Some(ErrorOperation::Searching) => {
+                // The failed search runs again, query and all.
+                let query = self.search_query.clone();
+                self.run_search(query, cmd_tx);
+            }
             Some(op) if op.is_startup() => {
                 self.status = "Connecting to Physna...".to_string();
                 self.request_label = "Connecting".to_string();
@@ -474,6 +607,121 @@ impl App {
         }
         self.request_in_flight = true;
         self.error_overlay = false;
+    }
+
+    /// Fold a key into the open search input box. Every printable character
+    /// types; Enter runs the search, Esc cancels, Ctrl-c quits. The box is
+    /// modal: nothing underneath moves while it is open.
+    fn handle_search_input_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_input = false;
+                self.search_text.clear();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Enter => {
+                self.search_input = false;
+                let query = self.search_text.trim().to_string();
+                self.search_text.clear();
+                // An empty query searches nothing: the box just closes.
+                if !query.is_empty() {
+                    self.run_search(query, cmd_tx);
+                }
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                self.search_text.pop();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.search_text.push(ch);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Run a search: open the results window (spinner and all), remember the
+    /// query, and ask the worker. A result whose echoed query differs is
+    /// discarded when it arrives, so a fast second search cannot show the
+    /// first search's matches.
+    fn run_search(&mut self, query: String, cmd_tx: &UnboundedSender<ApiCommand>) {
+        self.search_query = query;
+        self.search_results = true;
+        self.search_rows.clear();
+        self.search_cursor = 0;
+        self.search_h_scroll = 0;
+        self.search_truncated = false;
+        self.search_loading = true;
+        self.status = "Searching...".to_string();
+        self.request_in_flight = true;
+        self.request_label = "Searching".to_string();
+        let _ = cmd_tx.send(ApiCommand::Search {
+            query: self.search_query.clone(),
+        });
+    }
+
+    /// Fold a key into the open search results window: navigation, horizontal
+    /// scroll, `r` to run the query again, `e` to reopen the error overlay,
+    /// Esc to close the window, q/Ctrl-c to quit.
+    fn handle_search_results_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_results = false;
+            }
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.search_cursor + 1 < self.search_rows.len() {
+                    self.search_cursor += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.search_cursor = self.search_cursor.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                let last = self.search_rows.len().saturating_sub(1);
+                self.search_cursor = (self.search_cursor + self.page_size).min(last);
+            }
+            KeyCode::PageUp => {
+                self.search_cursor = self.search_cursor.saturating_sub(self.page_size);
+            }
+            KeyCode::Char('g') => self.search_cursor = 0,
+            KeyCode::Char('G') => {
+                self.search_cursor = self.search_rows.len().saturating_sub(1);
+            }
+            // Horizontal scroll of the grid when its columns do not all fit.
+            KeyCode::Left => self.scroll_search_h(-i32::from(H_SCROLL_STEP)),
+            KeyCode::Right => self.scroll_search_h(i32::from(H_SCROLL_STEP)),
+            // `r` runs the query again — the same "refresh" language as the
+            // folder view.
+            KeyCode::Char('r') => {
+                let query = self.search_query.clone();
+                self.run_search(query, cmd_tx);
+            }
+            // The header chip's "e to view": reopen the overlay for the last
+            // failure even from inside the window.
+            KeyCode::Char('e') if self.error.is_some() => {
+                self.error_overlay = true;
+            }
+            _ => {}
+        }
+        false
     }
 
     fn handle_tree_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) {
@@ -624,6 +872,27 @@ impl App {
                     self.status = format!("{} assets", self.assets.len());
                 }
             }
+            UiMsg::SearchResults {
+                query,
+                rows,
+                truncated,
+            } => {
+                // Discard a result that no longer matches the query on screen.
+                if query == self.search_query {
+                    self.search_rows = rows;
+                    self.search_truncated = truncated;
+                    self.search_loading = false;
+                    self.search_cursor = 0;
+                    self.search_h_scroll = 0;
+                    self.request_in_flight = false;
+                    // A search failure is cleared by a search that arrives.
+                    if self.search_load_failed() {
+                        self.error = None;
+                        self.error_overlay = false;
+                    }
+                    self.status = format!("{} matches", self.search_rows.len());
+                }
+            }
             UiMsg::Error { operation, message } => {
                 self.error = Some(ErrorInfo { operation, message });
                 // The overlay opens by itself and takes the keys until it is
@@ -631,6 +900,7 @@ impl App {
                 self.error_overlay = true;
                 self.loading = false;
                 self.assets_loading = false;
+                self.search_loading = false;
                 self.request_in_flight = false;
             }
         }
@@ -681,8 +951,9 @@ impl App {
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
-        // The error overlay is modal: the mouse is ignored while it is open.
-        if self.error_overlay {
+        // The error overlay and the search windows are modal: the mouse is
+        // ignored while any of them is open.
+        if self.error_overlay || self.search_input || self.search_results {
             return;
         }
         let (tree_area, assets_area) = pane_areas(area);
@@ -954,6 +1225,18 @@ mod tests {
             extension: None,
             status: "finished".to_string(),
             created_at: None,
+            updated_at: None,
+        }
+    }
+
+    /// A search row for the search tests.
+    fn search_row(name: &str) -> SearchRow {
+        SearchRow {
+            name: name.to_string(),
+            path: format!("/fixtures/{name}.glb"),
+            is_assembly: false,
+            extension: Some("glb".into()),
+            status: "finished".to_string(),
             updated_at: None,
         }
     }
@@ -1522,6 +1805,149 @@ mod tests {
             &ui,
         );
         assert_eq!(app.cursor(), cursor);
+        app.handle_mouse(
+            mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+    }
+
+    #[test]
+    fn slash_opens_the_search_input_and_enter_searches() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // `/` opens the input box from either pane.
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        assert!(app.search_input_open());
+
+        // Every printable character types; navigation keys do not leak through
+        // (the box is modal over the folder view).
+        for ch in "riv".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Char('j')), &tx);
+        assert_eq!(app.search_text(), "rivj");
+        assert_eq!(app.cursor(), 0, "the tree cursor stays put");
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        assert_eq!(app.search_text(), "riv");
+
+        // Enter runs the search and opens the results window.
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert!(!app.search_input_open());
+        assert!(app.search_results_open());
+        match rx.try_recv() {
+            Ok(ApiCommand::Search { query }) => assert_eq!(query, "riv"),
+            other => panic!("expected Search(riv), got {other:?}"),
+        }
+
+        // Esc cancels the input without searching.
+        app.handle_key(key(KeyCode::Esc), &tx); // close the results window
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        app.handle_key(key(KeyCode::Char('x')), &tx);
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.search_input_open());
+        assert!(!app.search_results_open());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn search_results_window_navigates_and_closes() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        app.search_rows = vec![search_row("a"), search_row("b"), search_row("c")];
+        app.search_loading = false;
+
+        // j/k move the cursor.
+        app.handle_key(key(KeyCode::Char('j')), &tx);
+        assert_eq!(app.search_cursor(), 1);
+        app.handle_key(key(KeyCode::Char('k')), &tx);
+        assert_eq!(app.search_cursor(), 0);
+        // PgDn pages (clamped at the end), g jumps back to the top.
+        app.handle_key(key(KeyCode::PageDown), &tx);
+        assert_eq!(app.search_cursor(), 2);
+        app.handle_key(key(KeyCode::Char('g')), &tx);
+        assert_eq!(app.search_cursor(), 0);
+        // ←/→ scroll the grid horizontally, and never below zero.
+        app.handle_key(key(KeyCode::Right), &tx);
+        assert_eq!(app.search_h_scroll(), H_SCROLL_STEP);
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::Left), &tx);
+        }
+        assert_eq!(app.search_h_scroll(), 0);
+        // Esc closes the window back to the folder view.
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.search_results_open());
+    }
+
+    #[test]
+    fn a_failed_search_opens_the_overlay_and_retries() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        rx.try_recv().ok(); // discard the Search the run sent
+
+        // The failure opens the overlay on top of the results window.
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::Searching,
+            message: "Could not search the tenant: down".to_string(),
+        });
+        assert!(app.error_overlay_open());
+        assert!(app.search_results_open());
+        assert!(app.search_load_failed());
+        assert!(!app.search_loading());
+
+        // `r` retries the search; the results window stays open behind.
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::Search { query }) => assert_eq!(query, "rivet"),
+            other => panic!("expected Search(rivet), got {other:?}"),
+        }
+        assert!(!app.error_overlay_open());
+        assert!(app.search_results_open());
+        assert!(app.search_loading());
+
+        // A result for a different query is discarded; the one for the query
+        // on screen lands and clears the failure.
+        app.handle_msg(UiMsg::SearchResults {
+            query: "other".to_string(),
+            rows: vec![search_row("stale")],
+            truncated: false,
+        });
+        assert!(app.search_rows().is_empty());
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![search_row("hit")],
+            truncated: true,
+        });
+        assert_eq!(app.search_rows().len(), 1);
+        assert!(app.search_truncated());
+        assert!(app.error().is_none());
+    }
+
+    #[test]
+    fn mouse_is_ignored_while_a_search_window_is_open() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+        let ui = UiState::default();
+
+        // The results window is modal: a click underneath does nothing.
+        app.run_search("rivet".to_string(), &tx);
+        let cursor = app.cursor();
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+
+        // So is the input box.
+        app.handle_key(key(KeyCode::Esc), &tx); // close the results window
+        app.handle_key(key(KeyCode::Char('/')), &tx); // open the input box
         app.handle_mouse(
             mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
             area,
