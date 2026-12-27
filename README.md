@@ -157,6 +157,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [x] Tenant-wide text search
 - [x] Geometric part-to-part search
 - [x] Asset details popup with clipboard copy
+- [x] Resizable pane divider (`[`/`]` between the folder tree and the asset grid)
 - [ ] Upload / download from the TUI
 
 ## License
