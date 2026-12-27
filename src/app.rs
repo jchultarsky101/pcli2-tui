@@ -7,13 +7,20 @@
 
 use std::collections::HashSet;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, UiMsg};
+use crate::ui::{asset_row_at, pane_areas, tree_row_at};
+
+/// How far one mouse-wheel notch moves the cursor.
+const WHEEL_STEP: usize = 3;
+/// How many columns `←`/`→` (or a touchpad swipe) scroll the asset grid.
+const H_SCROLL_STEP: u16 = 4;
 
 /// One visible row in the folder tree.
 #[derive(Debug, Clone)]
@@ -38,7 +45,7 @@ pub struct TreeRow {
 }
 
 /// One row in the asset grid. The fields mirror the grid's columns
-/// (Name · Type · Size · Status · Created · Updated) so sorting and rendering
+/// (Name · Type · Status · Created · Updated) so sorting and rendering
 /// read the same shape.
 #[derive(Debug, Clone)]
 pub struct AssetRow {
@@ -47,7 +54,6 @@ pub struct AssetRow {
     /// `"glb"`. The API's own `file_type` is near-constant (`"model"`), so the
     /// extension from the name is the useful "type".
     pub extension: Option<String>,
-    pub file_size: Option<u64>,
     pub status: String,
     /// Creation timestamp, ISO 8601 (`"2026-05-10T22:24:09.169Z"`). Lexicographic
     /// order on the raw string is chronological order.
@@ -63,7 +69,6 @@ pub enum SortColumn {
     #[default]
     Name,
     Type,
-    Size,
     Status,
     Created,
     Updated,
@@ -71,10 +76,9 @@ pub enum SortColumn {
 
 impl SortColumn {
     /// The sortable columns, in the order `s` cycles through them.
-    pub const ALL: [SortColumn; 6] = [
+    pub const ALL: [SortColumn; 5] = [
         SortColumn::Name,
         SortColumn::Type,
-        SortColumn::Size,
         SortColumn::Status,
         SortColumn::Created,
         SortColumn::Updated,
@@ -91,7 +95,6 @@ impl SortColumn {
         match self {
             SortColumn::Name => "Name",
             SortColumn::Type => "Type",
-            SortColumn::Size => "Size",
             SortColumn::Status => "Status",
             SortColumn::Created => "Created",
             SortColumn::Updated => "Updated",
@@ -139,6 +142,11 @@ pub struct App {
     assets_folder: Option<Option<Uuid>>,
     assets_loading: bool,
     asset_cursor: usize,
+    /// Horizontal scroll offset of the asset grid, in columns. The grid is
+    /// rendered at its natural width and this shifts the visible window; the
+    /// renderer clamps it to the grid's actual overflow, so only the lower
+    /// bound (zero) is enforced here.
+    asset_h_scroll: u16,
 
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
@@ -170,6 +178,7 @@ impl App {
             assets_folder: None,
             assets_loading: false,
             asset_cursor: 0,
+            asset_h_scroll: 0,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -200,6 +209,19 @@ impl App {
 
     pub fn asset_cursor(&self) -> usize {
         self.asset_cursor
+    }
+
+    /// The horizontal scroll offset of the asset grid, in columns.
+    pub fn asset_h_scroll(&self) -> u16 {
+        self.asset_h_scroll
+    }
+
+    /// Scroll the asset grid horizontally by `delta` columns (`←`/`→` and the
+    /// touchpad's ScrollLeft/ScrollRight call this). The renderer clamps the
+    /// offset to the grid's actual overflow, so only the lower bound is kept
+    /// here; the offset resets whenever a different folder's assets load.
+    pub fn scroll_assets_h(&mut self, delta: i32) {
+        self.asset_h_scroll = (self.asset_h_scroll as i32 + delta).max(0) as u16;
     }
 
     /// The column the asset grid is sorted by, and whether it is descending.
@@ -334,7 +356,9 @@ impl App {
             }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.open_folder(cmd_tx),
             KeyCode::Char('h') | KeyCode::Left => self.collapse_folder(),
-            KeyCode::Tab => self.focus = Focus::Assets,
+            // Shift+Tab walks the panes in reverse; with two panes that is the
+            // same toggle as Tab.
+            KeyCode::Tab | KeyCode::BackTab => self.focus = Focus::Assets,
             KeyCode::Char('g') => self.cursor = 0,
             KeyCode::Char('G') => self.cursor = self.rows.len().saturating_sub(1),
             _ => {}
@@ -358,7 +382,10 @@ impl App {
             KeyCode::PageUp => {
                 self.asset_cursor = self.asset_cursor.saturating_sub(self.page_size);
             }
-            KeyCode::Tab => self.focus = Focus::Tree,
+            KeyCode::Tab | KeyCode::BackTab => self.focus = Focus::Tree,
+            // Horizontal scroll of the grid when its columns do not all fit.
+            KeyCode::Left => self.scroll_assets_h(-i32::from(H_SCROLL_STEP)),
+            KeyCode::Right => self.scroll_assets_h(i32::from(H_SCROLL_STEP)),
             KeyCode::Char('s') => {
                 self.sort_column = self.sort_column.next();
                 self.sort_assets();
@@ -392,6 +419,7 @@ impl App {
         self.assets_loading = true;
         self.assets.clear();
         self.asset_cursor = 0;
+        self.asset_h_scroll = 0;
         self.status = "Loading assets...".to_string();
         let _ = cmd_tx.send(ApiCommand::ListAssets(uuid));
     }
@@ -436,6 +464,7 @@ impl App {
                     self.sort_assets();
                     self.assets_loading = false;
                     self.asset_cursor = 0;
+                    self.asset_h_scroll = 0;
                     self.error = None;
                     self.status = format!("{} assets", self.assets.len());
                 }
@@ -466,7 +495,8 @@ impl App {
 
     /// Order `assets` by the current sort column. Ties fall back to the name so
     /// the order stays stable and readable whatever the column. `None` values
-    /// (an asset with no size, say) sort before any value in ascending order.
+    /// (an asset with no timestamp, say) sort before any value in ascending
+    /// order.
     fn sort_assets(&mut self) {
         let column = self.sort_column;
         let desc = self.sort_desc;
@@ -474,7 +504,6 @@ impl App {
             let primary = match column {
                 SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 SortColumn::Type => a.extension.cmp(&b.extension),
-                SortColumn::Size => a.file_size.cmp(&b.file_size),
                 SortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
                 SortColumn::Created => a.created_at.cmp(&b.created_at),
                 SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
@@ -483,6 +512,67 @@ impl App {
             let order = primary.then(tiebreak);
             if desc { order.reverse() } else { order }
         });
+    }
+
+    /// Fold a mouse event into state. A click focuses the pane it lands in and
+    /// moves that pane's cursor to the row clicked; the wheel scrolls the pane
+    /// under the pointer (or the focused pane when the pointer is over chrome);
+    /// a horizontal swipe scrolls the asset grid. Geometry comes from
+    /// [`crate::ui`], so a click lands where the panes are actually drawn.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+        let (tree_area, assets_area) = pane_areas(area);
+        let position = Position {
+            x: mouse.column,
+            y: mouse.row,
+        };
+        let over_tree = tree_area.contains(position);
+        let over_assets = assets_area.contains(position);
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if over_tree {
+                    self.focus = Focus::Tree;
+                    if let Some(index) = tree_row_at(tree_area, mouse.row) {
+                        self.cursor = index.min(self.rows.len().saturating_sub(1));
+                    }
+                } else if over_assets {
+                    self.focus = Focus::Assets;
+                    if let Some(index) = asset_row_at(assets_area, mouse.row) {
+                        self.asset_cursor = index.min(self.assets.len().saturating_sub(1));
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                self.wheel_scroll(-(WHEEL_STEP as i64), over_tree, over_assets)
+            }
+            MouseEventKind::ScrollDown => {
+                self.wheel_scroll(WHEEL_STEP as i64, over_tree, over_assets)
+            }
+            MouseEventKind::ScrollLeft if over_assets => {
+                self.scroll_assets_h(-i32::from(H_SCROLL_STEP))
+            }
+            MouseEventKind::ScrollRight if over_assets => {
+                self.scroll_assets_h(i32::from(H_SCROLL_STEP))
+            }
+            _ => {}
+        }
+    }
+
+    /// Move the cursor of the pane under the pointer (or the focused pane when
+    /// the pointer is over chrome) by `delta` rows, clamped to the list.
+    fn wheel_scroll(&mut self, delta: i64, over_tree: bool, over_assets: bool) {
+        let target = if over_tree {
+            Focus::Tree
+        } else if over_assets {
+            Focus::Assets
+        } else {
+            self.focus
+        };
+        let (cursor, len) = match target {
+            Focus::Tree => (&mut self.cursor, self.rows.len()),
+            Focus::Assets => (&mut self.asset_cursor, self.assets.len()),
+        };
+        *cursor = ((*cursor as i64 + delta).clamp(0, len.saturating_sub(1) as i64)) as usize;
     }
 
     /// Rebuild the flattened, visible tree rows from the hierarchy and the
@@ -693,11 +783,20 @@ mod tests {
         AssetRow {
             name: name.to_string(),
             extension: None,
-            file_size: None,
             status: "finished".to_string(),
             created_at: None,
             updated_at: None,
             is_assembly: false,
+        }
+    }
+
+    /// A mouse event at `(column, row)`.
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
         }
     }
 
@@ -713,7 +812,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('s')), &tx);
         assert_eq!(app.sort_column(), SortColumn::Type);
         app.handle_key(key(KeyCode::Char('s')), &tx);
-        assert_eq!(app.sort_column(), SortColumn::Size);
+        assert_eq!(app.sort_column(), SortColumn::Status);
         // Wraps around after Updated.
         app.sort_column = SortColumn::Updated;
         app.handle_key(key(KeyCode::Char('s')), &tx);
@@ -731,16 +830,13 @@ mod tests {
     #[test]
     fn sort_orders_by_the_chosen_column() {
         let mut app = loaded_app();
-        // Deliberately unsorted: name, extension, size all disagree.
+        // Deliberately unsorted: name, extension and created date disagree.
         let mut rows = vec![asset("charlie"), asset("alpha"), asset("bravo")];
         rows[0].extension = Some("stl".into());
-        rows[0].file_size = Some(300);
         rows[0].created_at = Some("2026-01-03T00:00:00Z".into());
         rows[1].extension = Some("glb".into());
-        rows[1].file_size = Some(100);
         rows[1].created_at = Some("2026-01-01T00:00:00Z".into());
         rows[2].extension = Some("par".into());
-        rows[2].file_size = Some(200);
         rows[2].created_at = Some("2026-01-02T00:00:00Z".into());
         app.assets = rows;
 
@@ -749,13 +845,7 @@ mod tests {
         let names: Vec<&str> = app.assets().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["alpha", "bravo", "charlie"]);
 
-        // By size ascending: alpha(100), bravo(200), charlie(300).
-        app.sort_column = SortColumn::Size;
-        app.sort_assets();
-        let sizes: Vec<u64> = app.assets().iter().filter_map(|r| r.file_size).collect();
-        assert_eq!(sizes, [100, 200, 300]);
-
-        // Same column, reversed: charlie(300) first.
+        // Same column, reversed: charlie first.
         app.sort_desc = true;
         app.sort_assets();
         assert_eq!(app.assets()[0].name, "charlie");
@@ -848,6 +938,80 @@ mod tests {
         assert_eq!(app.focus(), Focus::Assets);
         app.handle_key(key(KeyCode::Tab), &tx);
         assert_eq!(app.focus(), Focus::Tree);
+    }
+
+    #[test]
+    fn backtab_switches_panes_in_reverse() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // With two panes, Shift+Tab is the same toggle as Tab.
+        assert_eq!(app.focus(), Focus::Tree);
+        app.handle_key(key(KeyCode::BackTab), &tx);
+        assert_eq!(app.focus(), Focus::Assets);
+        app.handle_key(key(KeyCode::BackTab), &tx);
+        assert_eq!(app.focus(), Focus::Tree);
+    }
+
+    #[test]
+    fn arrows_scroll_the_asset_grid() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+
+        app.handle_key(key(KeyCode::Right), &tx);
+        assert_eq!(app.asset_h_scroll(), H_SCROLL_STEP);
+        app.handle_key(key(KeyCode::Right), &tx);
+        assert_eq!(app.asset_h_scroll(), 2 * H_SCROLL_STEP);
+
+        // Left scrolls back, and never goes below zero.
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::Left), &tx);
+        }
+        assert_eq!(app.asset_h_scroll(), 0);
+    }
+
+    #[test]
+    fn mouse_click_focuses_the_pane_and_selects_a_row() {
+        let mut app = loaded_app();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, assets_area) = pane_areas(area);
+        app.assets = vec![asset("a"), asset("b"), asset("c")];
+
+        // The tree list body starts one row below the top border; the third
+        // body row is index 2.
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 3),
+            area,
+        );
+        assert_eq!(app.focus(), Focus::Tree);
+        assert_eq!(app.cursor(), 2);
+
+        // The asset table's first body row is two rows below the top border
+        // (border, then header), so this click picks the second asset.
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                60,
+                assets_area.y + 3,
+            ),
+            area,
+        );
+        assert_eq!(app.focus(), Focus::Assets);
+        assert_eq!(app.asset_cursor(), 1);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_pane_under_the_pointer() {
+        let mut app = loaded_app();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+
+        // Rows are /, alpha, mid, zeta (4 rows): one notch down, then up.
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2), area);
+        assert_eq!(app.cursor(), WHEEL_STEP);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, tree_area.y + 2), area);
+        assert_eq!(app.cursor(), 0);
     }
 
     #[test]

@@ -134,7 +134,6 @@ pub async fn api_worker(
                             .map(|asset| AssetRow {
                                 name: asset.name(),
                                 extension: crate::app::file_extension(&asset.name()),
-                                file_size: asset.file_size(),
                                 status: asset.normalized_processing_status(),
                                 created_at: asset.created_at().cloned(),
                                 updated_at: asset.updated_at().cloned(),

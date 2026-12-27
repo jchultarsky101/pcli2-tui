@@ -14,8 +14,12 @@ Usage:
 
 `keys` is a sequence of keystrokes to send after the tree loads, e.g.:
     tui_screen.py target/debug/pcli2-tui j j j \\r
+Keys are written verbatim, so terminal escape sequences work too (e.g. a
+mouse press: $'\\x1b[<0;60;5M').
 Env:
     TUI_WAIT  seconds to wait for the tree before sending keys (default 6)
+    TUI_COLS  terminal columns (default 120)
+    TUI_ROWS  terminal rows (default 40)
 """
 import fcntl
 import os
@@ -32,7 +36,8 @@ import pyte
 BIN = sys.argv[1] if len(sys.argv) > 1 else "target/debug/pcli2-tui"
 KEYS = sys.argv[2:]
 WAIT_SECS = float(os.environ.get("TUI_WAIT", "6"))
-COLS, ROWS = 120, 40
+COLS = int(os.environ.get("TUI_COLS", "120"))
+ROWS = int(os.environ.get("TUI_ROWS", "40"))
 
 
 def drain(master, stream, deadline):

@@ -12,13 +12,13 @@ use std::io::{self, Stdout};
 use std::time::Duration;
 
 use crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     execute,
     terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
     },
 };
-use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -31,7 +31,7 @@ fn main() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         original_hook(info);
     }));
 
@@ -51,7 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Terminal setup.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = App::new();
@@ -59,7 +59,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Terminal teardown, reached on both success and error.
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     outcome
@@ -88,14 +92,20 @@ fn event_loop(
             return Ok(());
         }
 
-        // Wait for a key. The short timeout keeps the UI responsive to API results
-        // while idle; redraws happen every iteration regardless.
+        // Wait for a key or mouse event. The short timeout keeps the UI
+        // responsive to API results while idle; redraws happen every iteration
+        // regardless.
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 // Windows reports both press and release; only act on presses.
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key, cmd_tx) {
                         return Ok(());
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if let Ok((width, height)) = size() {
+                        app.handle_mouse(mouse, Rect::new(0, 0, width, height));
                     }
                 }
                 _ => {}

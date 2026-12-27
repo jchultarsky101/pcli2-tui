@@ -8,12 +8,13 @@
 
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Table, TableState,
+        ScrollbarOrientation, ScrollbarState, StatefulWidget, Table, TableState,
     },
 };
 
@@ -25,10 +26,12 @@ const ACCENT: Color = Color::Cyan;
 /// unfocused pane's border.
 const MUTED: Color = Color::DarkGray;
 
-/// Widths of the asset grid's fixed columns. The Name column takes whatever is
-/// left over, so the grid degrades gracefully on wide terminals.
+/// Widths of the asset grid's fixed columns, and the narrowest the Name column
+/// gets. When the pane is too narrow for every column at its full width, the
+/// grid scrolls horizontally instead of squeezing the columns (see
+/// [`render_assets`]).
+const MIN_NAME_WIDTH: u16 = 10;
 const TYPE_WIDTH: u16 = 6;
-const SIZE_WIDTH: u16 = 9;
 const STATUS_WIDTH: u16 = 11;
 const DATE_WIDTH: u16 = 11;
 
@@ -51,12 +54,46 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_header(frame, app, areas[0]);
     render_breadcrumb(frame, app, areas[1]);
 
-    let panes = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-        .split(areas[2]);
-
-    render_tree(frame, app, panes[0]);
-    render_assets(frame, app, panes[1]);
+    let (tree_area, assets_area) = pane_areas(frame.area());
+    render_tree(frame, app, tree_area);
+    render_assets(frame, app, assets_area);
     render_footer(frame, app, areas[3]);
+}
+
+/// The two pane rectangles for a terminal area. Shared by the renderer and the
+/// mouse hit-testing in [`crate::app`], so a click lands where the panes are
+/// actually drawn.
+pub fn pane_areas(area: Rect) -> (Rect, Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(1), // header
+        Constraint::Length(1), // breadcrumb
+        Constraint::Min(3),    // main panes
+        Constraint::Length(1), // footer
+    ])
+    .split(area);
+    let panes =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).split(rows[2]);
+    (panes[0], panes[1])
+}
+
+/// The folder-tree row a click at `row` selects, or `None` when the row is a
+/// border rather than list body. The caller clamps the index to the rows.
+pub fn tree_row_at(pane: Rect, row: u16) -> Option<usize> {
+    // The top border is row `pane.y` and the bottom border is
+    // `pane.y + pane.height - 1`; anything between is a list row.
+    let index = row.checked_sub(pane.y + 1)? as usize;
+    (row < pane.y + pane.height.saturating_sub(1)).then_some(index)
+}
+
+/// The asset-grid row a click at `row` selects, or `None` when the row is a
+/// border, the pane title, or the table's header row rather than an asset. The
+/// caller clamps the index to the assets.
+pub fn asset_row_at(pane: Rect, row: u16) -> Option<usize> {
+    // The top border is row `pane.y`, the table header is `pane.y + 1`, and
+    // the bottom border is `pane.y + pane.height - 1`; anything between is an
+    // asset row.
+    let index = row.checked_sub(pane.y + 2)? as usize;
+    (row < pane.y + pane.height.saturating_sub(1)).then_some(index)
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -262,17 +299,25 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let inner = block.inner(area);
-    // The header row takes one line, so the body overflows the pane once there
-    // are more rows than the pane has left after the header.
-    let body_height = inner.height.saturating_sub(1) as usize;
-    let scrollable = total > body_height;
-    let table_area = if scrollable {
-        Rect {
-            width: inner.width.saturating_sub(1),
-            ..inner
-        }
-    } else {
-        inner
+    // The grid's natural width: every column at its full width. When the pane
+    // is narrower than that, the grid scrolls horizontally instead of squeezing
+    // the columns; `h_overflow` is how far it can scroll.
+    let spacing = SortColumn::ALL.len() as u16 - 1;
+    let fixed_width = TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + spacing;
+    let natural_width = MIN_NAME_WIDTH + fixed_width;
+    let h_overflow = natural_width.saturating_sub(inner.width);
+    let h_scroll = app.asset_h_scroll().min(h_overflow);
+
+    // The table header takes one line and, when the grid overflows, a
+    // horizontal scrollbar takes the bottom line.
+    let h_bar_height = u16::from(h_overflow > 0);
+    let body_height = inner.height.saturating_sub(1 + h_bar_height) as usize;
+    let v_scrollable = total > body_height;
+    let v_bar_width = u16::from(v_scrollable);
+    let table_area = Rect {
+        width: inner.width.saturating_sub(v_bar_width),
+        height: inner.height.saturating_sub(h_bar_height),
+        ..inner
     };
 
     frame.render_widget(block, area);
@@ -307,10 +352,6 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::new(Line::from(name_spans)),
                 Cell::new(asset.extension.clone().unwrap_or_default()),
                 Cell::new(Span::styled(
-                    right_align(&format_size(asset.file_size), SIZE_WIDTH as usize),
-                    Style::default().fg(MUTED),
-                )),
-                Cell::new(Span::styled(
                     asset.status.clone(),
                     Style::default().fg(status_color(&asset.status)),
                 )),
@@ -321,9 +362,8 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
 
     let widths = [
-        Constraint::Min(10), // Name: whatever is left
+        Constraint::Min(MIN_NAME_WIDTH), // Name: whatever is left
         Constraint::Length(TYPE_WIDTH),
-        Constraint::Length(SIZE_WIDTH),
         Constraint::Length(STATUS_WIDTH),
         Constraint::Length(DATE_WIDTH),
         Constraint::Length(DATE_WIDTH),
@@ -337,12 +377,34 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(rows, widths)
         .header(header)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(table, table_area, &mut state);
 
-    if scrollable {
+    if h_overflow > 0 {
+        // The grid is wider than the pane: render it at its natural width into
+        // a scratch buffer, then copy the visible window — shifted by the
+        // scroll offset — into the frame.
+        let natural = Rect::new(0, 0, natural_width, table_area.height);
+        let mut scratch = Buffer::empty(natural);
+        table.render(natural, &mut scratch, &mut state);
+        let dest = frame.buffer_mut();
+        for row in 0..table_area.height {
+            for col in 0..table_area.width {
+                if let (Some(src), Some(cell)) = (
+                    scratch.cell((h_scroll + col, row)),
+                    dest.cell_mut((table_area.x + col, table_area.y + row)),
+                ) {
+                    *cell = src.clone();
+                }
+            }
+        }
+    } else {
+        frame.render_stateful_widget(table, table_area, &mut state);
+    }
+
+    if v_scrollable {
         let bar_area = Rect {
             x: inner.x + inner.width.saturating_sub(1),
             width: 1.min(inner.width),
+            height: inner.height.saturating_sub(h_bar_height),
             ..inner
         };
         let mut scroll_state = ScrollbarState::new(total).position(app.asset_cursor());
@@ -352,15 +414,32 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
             &mut scroll_state,
         );
     }
+
+    if h_overflow > 0 {
+        let bar_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(1),
+            width: inner.width.saturating_sub(v_bar_width),
+            height: 1,
+        };
+        let mut scroll_state = ScrollbarState::new(natural_width as usize)
+            .position(h_scroll as usize)
+            .viewport_content_length(table_area.width as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::HorizontalBottom),
+            bar_area,
+            &mut scroll_state,
+        );
+    }
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hints = match app.focus() {
         Focus::Tree => {
-            "j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab assets · r refresh · q quit"
+            "j/k move · PgUp/PgDn page · l/Enter open · h collapse · Tab switch pane · r refresh · q quit"
         }
         Focus::Assets => {
-            "j/k move · s sort · S reverse · PgUp/PgDn page · Tab folders · r refresh · q quit"
+            "j/k move · ←/→ scroll · s sort · S reverse · PgUp/PgDn page · Tab switch pane · r refresh · q quit"
         }
     };
     frame.render_widget(Paragraph::new(format!(" {hints} ")), area);
@@ -411,42 +490,10 @@ fn status_color(status: &str) -> Color {
     }
 }
 
-/// Format a byte count for display (e.g. `1.4 MB`).
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
-}
-
-/// The Size column's cell: a formatted byte count, or blank when the API did
-/// not report one (common on the demo tenant).
-fn format_size(bytes: Option<u64>) -> String {
-    bytes.map(human_size).unwrap_or_default()
-}
-
 /// The Created/Updated columns show the date part of an ISO 8601 timestamp
 /// (`"2026-05-10"`), which is what fits a grid column and still reads
 /// chronologically. Blank when the asset has no timestamp.
 fn format_date(iso: Option<&str>) -> String {
     iso.map(|stamp| stamp.split('T').next().unwrap_or(stamp).to_string())
         .unwrap_or_default()
-}
-
-/// Right-align `text` in `width` columns (for the numeric Size column), so the
-/// numbers line up on their least-significant digit.
-fn right_align(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len >= width {
-        text.to_string()
-    } else {
-        format!("{}{}", " ".repeat(width - len), text)
-    }
 }

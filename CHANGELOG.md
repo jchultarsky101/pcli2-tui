@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Two-pane folder/asset browser TUI: a navigable folder tree (expand/collapse,
   active-folder selection) on the left and the selected folder's asset list
-  (name, processing status, assembly badge, size) on the right. Vim-style
+  (name, processing status, assembly badge) on the right. Vim-style
   keybindings with arrow aliases, built on ratatui/crossterm. All API calls go
   through the PCLI2 library and reuse its configuration and credential store.
 - A breadcrumb line under the header that always shows the path of the folder
@@ -23,13 +23,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   title, and a scrollbar that appears only when the tree overflows its pane.
 - Semantic status colours for asset processing state (finished green, in-flight
   yellow, error red, everything else quiet grey).
-- The asset pane is a sortable grid — Name · Type · Size · Status · Created ·
-  Updated. `s` cycles the sort column and `S` reverses the direction; the active
-  column is marked `▲`/`▼` in the header. Sorting is client-side (the data is
-  already loaded), so it is instant. The Type column shows the file extension
-  taken from the name (the API's own `file_type` is near-constant), and
-  Created/Updated show the date part of the ISO timestamp while sorting on the
-  full timestamp keeps the order chronological.
+- The asset pane is a sortable grid — Name · Type · Status · Created · Updated.
+  `s` cycles the sort column and `S` reverses the direction; the active column
+  is marked `▲`/`▼` in the header. Sorting is client-side (the data is already
+  loaded), so it is instant. The Type column shows the file extension taken from
+  the name (the API's own `file_type` is near-constant), and Created/Updated show
+  the date part of the ISO timestamp while sorting on the full timestamp keeps
+  the order chronological. There is no Size column: the API never reports one
+  for assets on this tenant.
+- Horizontal scrolling for the asset grid: when the columns do not fit the pane,
+  `←`/`→` shift the visible window (a horizontal scrollbar shows the position)
+  instead of squeezing the columns.
+- Mouse support: a click focuses the pane it lands in and selects that row, the
+  wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
+  scrolls the asset grid.
+- `Shift+Tab` switches panes in reverse (with two panes, the same toggle as
+  `Tab`).
 - `scripts/tui_screen.py`: development aid that drives the TUI through a PTY and
   reconstructs the rendered screen (requires `pyte`).
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.
