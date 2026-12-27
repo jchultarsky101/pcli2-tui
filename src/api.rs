@@ -291,10 +291,12 @@ async fn command_loop(
                                 let name = asset.name();
                                 SearchRow {
                                     name: name.clone(),
+                                    uuid: asset.uuid().to_string(),
                                     path: asset.path(),
                                     is_assembly: asset.is_assembly(),
                                     extension: crate::app::file_extension(&name),
                                     status: asset.normalized_processing_status(),
+                                    created_at: asset.created_at().cloned(),
                                     updated_at: asset.updated_at().cloned(),
                                 }
                             })

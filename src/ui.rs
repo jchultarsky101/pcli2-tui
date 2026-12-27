@@ -403,9 +403,12 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     }
 
     let inner = block.inner(window);
-    // The grid's natural width: six columns at their full widths, the same
-    // frozen-Name machinery as the folder grid.
-    let fixed_width = PATH_WIDTH + ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + DATE_WIDTH + 5;
+    // The grid's natural width: eight columns at their full widths, the same
+    // frozen-Name machinery as the folder grid. It is a superset of the folder
+    // grid (Name · Assembly · Type · Status · Created · Updated · UUID) plus
+    // the folder path a tenant-wide search needs.
+    let fixed_width =
+        PATH_WIDTH + ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + UUID_WIDTH + 7;
     let natural_width = MIN_NAME_WIDTH + fixed_width;
     let h_overflow = natural_width.saturating_sub(inner.width);
     let h_scroll = app.search_h_scroll().min(h_overflow);
@@ -425,14 +428,16 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     frame.render_widget(block, window);
 
     let header = Row::new(
-        ["Name", "Path", "Assembly", "Type", "Status", "Updated"]
-            .iter()
-            .map(|label| {
-                Cell::new(Span::styled(
-                    *label,
-                    Style::default().add_modifier(Modifier::BOLD),
-                ))
-            }),
+        [
+            "Name", "Path", "Assembly", "Type", "Status", "Created", "Updated", "UUID",
+        ]
+        .iter()
+        .map(|label| {
+            Cell::new(Span::styled(
+                *label,
+                Style::default().add_modifier(Modifier::BOLD),
+            ))
+        }),
     );
 
     let rows: Vec<Row> = app
@@ -455,7 +460,9 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
                     row.status.clone(),
                     Style::default().fg(status_color(&row.status)),
                 )),
+                Cell::new(format_date(row.created_at.as_deref())),
                 Cell::new(format_date(row.updated_at.as_deref())),
+                Cell::new(row.uuid.clone()),
             ])
         })
         .collect();
@@ -467,6 +474,8 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
         Constraint::Length(TYPE_WIDTH),
         Constraint::Length(STATUS_WIDTH),
         Constraint::Length(DATE_WIDTH),
+        Constraint::Length(DATE_WIDTH),
+        Constraint::Length(UUID_WIDTH),
     ];
 
     // The table state is kept across frames (ui.search_table) so its scroll
@@ -1120,18 +1129,20 @@ mod tests {
             query: "rivet".to_string(),
             rows: vec![SearchRow {
                 name: "rivet.glb".to_string(),
+                uuid: "0d9ff1e6-1234-5678-9abc-def012345678".to_string(),
                 path: "/fixtures/rivet.glb".to_string(),
                 is_assembly: false,
                 extension: Some("glb".to_string()),
                 status: "finished".to_string(),
+                created_at: Some("2026-05-09T08:00:00Z".to_string()),
                 updated_at: Some("2026-05-10T22:24:09Z".to_string()),
             }],
             truncated: true,
         });
 
-        // On a 120-column screen — the width the grid is designed for — every
+        // On a 160-column screen — wide enough for all eight columns — every
         // column fits without scrolling.
-        let screen = screen_sized(&app, 120, 30);
+        let screen = screen_sized(&app, 160, 30);
         // The window names the query, the cursor position, and that more
         // matches exist beyond the limit.
         assert!(screen.contains("Search \"rivet\""));
@@ -1139,11 +1150,18 @@ mod tests {
         // The row shows the match and where it lives.
         assert!(screen.contains("rivet.glb"));
         assert!(screen.contains("/fixtures/rivet.glb"));
-        // The columns the search grid has.
+        // The search grid is a superset of the folder grid: it shows every
+        // column the folder grid does (Created, Updated, UUID included), plus
+        // the folder path.
         assert!(screen.contains("Path"));
+        assert!(screen.contains("Created"));
         assert!(screen.contains("Updated"));
-        // The date column shows the date part of the timestamp.
+        assert!(screen.contains("UUID"));
+        // The date columns show the date part of each timestamp, and the UUID
+        // column shows the full identifier.
+        assert!(screen.contains("2026-05-09"));
         assert!(screen.contains("2026-05-10"));
+        assert!(screen.contains("0d9ff1e6-1234-5678-9abc-def012345678"));
     }
 
     #[test]

@@ -76,18 +76,23 @@ pub struct AssetRow {
     pub updated_at: Option<String>,
 }
 
-/// One row in the search results grid. The same shape as [`AssetRow`] for the
-/// columns the search grid shares (Name · Assembly · Type · Status · Updated),
-/// plus the asset's path — search is tenant-wide, so where the match lives is
-/// context the folder grid never needed.
+/// One row in the search results grid. A superset of [`AssetRow`]: every
+/// column the folder grid shows (Name · Assembly · Type · Status · Created ·
+/// Updated · UUID) is here, plus the asset's path — search is tenant-wide, so
+/// where the match lives is context the folder grid never needed.
 #[derive(Debug, Clone)]
 pub struct SearchRow {
     pub name: String,
+    /// The asset's UUID, hyphenated lowercase (`"0d9ff1e6-…"`), as in the
+    /// folder grid's UUID column.
+    pub uuid: String,
     /// The asset's full path, e.g. `/0_WEBINAR_DEMO/rivet.glb`.
     pub path: String,
     pub is_assembly: bool,
     pub extension: Option<String>,
     pub status: String,
+    /// Creation timestamp, ISO 8601.
+    pub created_at: Option<String>,
     /// Last-update timestamp, ISO 8601.
     pub updated_at: Option<String>,
 }
@@ -1233,10 +1238,12 @@ mod tests {
     fn search_row(name: &str) -> SearchRow {
         SearchRow {
             name: name.to_string(),
+            uuid: "00000000-0000-0000-0000-000000000001".to_string(),
             path: format!("/fixtures/{name}.glb"),
             is_assembly: false,
             extension: Some("glb".into()),
             status: "finished".to_string(),
+            created_at: Some("2026-01-01T00:00:00Z".to_string()),
             updated_at: None,
         }
     }
