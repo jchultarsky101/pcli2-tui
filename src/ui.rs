@@ -42,11 +42,13 @@ const STATUS_WIDTH: u16 = 11;
 const DATE_WIDTH: u16 = 11;
 /// The full hyphenated UUID (8-4-4-4-12).
 const UUID_WIDTH: u16 = 36;
-/// Width of the search grid's Path column. Search is tenant-wide, so the
-/// folder a match lives in is context the folder grid never needed; the column
-/// is fixed-width like the others, and the grid scrolls horizontally when the
-/// window is too narrow (the Name column stays frozen, as in the folder grid).
-const PATH_WIDTH: u16 = 30;
+/// The search grid's Path column grows to the longest match's path, so full
+/// paths display, capped at this width so one pathological path cannot blow the
+/// layout up; longer paths are truncated with an ellipsis. Search is
+/// tenant-wide, so the folder a match lives in is context the folder grid never
+/// needed. The grid still scrolls horizontally when the window is too narrow
+/// (the Name column stays frozen, as in the folder grid).
+const MAX_PATH_WIDTH: u16 = 80;
 
 /// The activity spinner: ten braille-dot frames, cycled while an API request is
 /// in flight. The event loop advances [`crate::app::App::spinner_frame`] on
@@ -343,10 +345,36 @@ fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), input);
 }
 
+/// The width of the search grid's Path column: the longest match's path, so
+/// full paths display, capped at [`MAX_PATH_WIDTH`] so one pathological path
+/// cannot blow the layout up. Computed once per search, so the layout is stable
+/// while the window is open. The geometric grid reuses it.
+fn path_column_width(rows: &[crate::app::SearchRow]) -> u16 {
+    rows.iter()
+        .map(|row| row.path.chars().count() as u16)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_PATH_WIDTH)
+}
+
+/// Truncate `text` to `width` display columns, appending an ellipsis when it
+/// does not fit, so truncation in the Path column is visible rather than a
+/// silent clip. A no-op when the text already fits.
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// The search results window: a large floating panel over the whole screen,
-/// showing the tenant-wide matches in a grid like the folder's asset list
-/// (Name · Path · Assembly · Type · Status · Updated, Name frozen, horizontal
-/// scroll when the window is too narrow). It is modal over the folder view:
+/// showing the tenant-wide matches in a grid that is a superset of the folder's
+/// asset list (Name · Path · Assembly · Type · Status · Created · Updated ·
+/// UUID, Name frozen, horizontal scroll when the window is too narrow). It is
+/// modal over the folder view:
 /// Esc closes it back to the folders.
 fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // The window floats with a two-column margin on every side.
@@ -403,12 +431,14 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     }
 
     let inner = block.inner(window);
-    // The grid's natural width: eight columns at their full widths, the same
-    // frozen-Name machinery as the folder grid. It is a superset of the folder
-    // grid (Name · Assembly · Type · Status · Created · Updated · UUID) plus
-    // the folder path a tenant-wide search needs.
+    // The Path column grows to the longest match's path (capped), so full paths
+    // display; the grid's natural width follows it. Eight columns at their full
+    // widths, the same frozen-Name machinery as the folder grid. It is a
+    // superset of the folder grid (Name · Assembly · Type · Status · Created ·
+    // Updated · UUID) plus the folder path a tenant-wide search needs.
+    let path_width = path_column_width(app.search_rows());
     let fixed_width =
-        PATH_WIDTH + ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + UUID_WIDTH + 7;
+        path_width + ASSEMBLY_WIDTH + TYPE_WIDTH + STATUS_WIDTH + 2 * DATE_WIDTH + UUID_WIDTH + 7;
     let natural_width = MIN_NAME_WIDTH + fixed_width;
     let h_overflow = natural_width.saturating_sub(inner.width);
     let h_scroll = app.search_h_scroll().min(h_overflow);
@@ -448,8 +478,10 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
                 // Name: the frozen identifier column.
                 Cell::new(row.name.clone()),
                 // Path: where the match lives — the context a tenant-wide
-                // search needs and the folder grid never did.
-                Cell::new(row.path.clone()),
+                // search needs and the folder grid never did. Truncated with an
+                // ellipsis only when it exceeds the (capped) column width, so
+                // truncation is visible rather than a silent clip.
+                Cell::new(ellipsize(&row.path, path_width as usize)),
                 // Assembly: the gear badge, as in the folder grid.
                 Cell::new(Span::styled(
                     if row.is_assembly { "⚙" } else { "" },
@@ -469,7 +501,7 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
 
     let widths = [
         Constraint::Min(MIN_NAME_WIDTH), // Name: frozen, whatever is left
-        Constraint::Length(PATH_WIDTH),
+        Constraint::Length(path_width),
         Constraint::Length(ASSEMBLY_WIDTH),
         Constraint::Length(TYPE_WIDTH),
         Constraint::Length(STATUS_WIDTH),
@@ -1053,6 +1085,21 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// A search row with the given path, for the Path-column tests. The other
+    /// fields are fillers; only the path matters here.
+    fn row_with_path(path: &str) -> SearchRow {
+        SearchRow {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+            path: path.to_string(),
+            is_assembly: false,
+            extension: Some("stp".to_string()),
+            status: "finished".to_string(),
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
     #[test]
     fn error_overlay_shows_the_failure_and_keys() {
         let mut app = App::new();
@@ -1162,6 +1209,82 @@ mod tests {
         assert!(screen.contains("2026-05-09"));
         assert!(screen.contains("2026-05-10"));
         assert!(screen.contains("0d9ff1e6-1234-5678-9abc-def012345678"));
+    }
+
+    #[test]
+    fn ellipsize_truncates_with_an_ellipsis_only_when_needed() {
+        // Text that fits is returned unchanged.
+        assert_eq!(ellipsize("short/path.stp", 20), "short/path.stp");
+        // Text exactly at the width is unchanged — no ellipsis.
+        assert_eq!(ellipsize("0123456789", 10), "0123456789");
+        // Text longer than the width is truncated to width-1 chars plus an
+        // ellipsis, so the result is exactly `width` columns wide.
+        let long = "a".repeat(30);
+        assert_eq!(ellipsize(&long, 10), format!("{}…", "a".repeat(9)));
+        assert_eq!(ellipsize(&long, 10).chars().count(), 10);
+    }
+
+    #[test]
+    fn path_column_width_fits_the_longest_path_up_to_the_cap() {
+        // With paths shorter than the cap, the column is the longest path, so
+        // full paths display.
+        let rows = vec![row_with_path("a/b.stp"), row_with_path("a/longer_name.stp")];
+        assert_eq!(
+            path_column_width(&rows),
+            "a/longer_name.stp".chars().count() as u16
+        );
+        // A path longer than the cap is capped at MAX_PATH_WIDTH, so one
+        // pathological path cannot blow the layout up.
+        let capped = vec![row_with_path(&"x".repeat(MAX_PATH_WIDTH as usize + 20))];
+        assert_eq!(path_column_width(&capped), MAX_PATH_WIDTH);
+    }
+
+    #[test]
+    fn search_results_window_shows_the_full_path_when_it_fits() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "rivet".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        let path = "some/deep/folder/structure/rivet_asset.stp";
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![row_with_path(path)],
+            truncated: false,
+        });
+
+        // On a screen wide enough for the grid, the Path column grew to the
+        // match's path, so the full path displays.
+        let screen = screen_sized(&app, 160, 30);
+        assert!(screen.contains(path));
+    }
+
+    #[test]
+    fn search_results_window_ellipsizes_a_path_beyond_the_cap() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "rivet".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        // A path well beyond the cap: the column is capped, so the cell shows
+        // MAX_PATH_WIDTH-1 chars plus an ellipsis — truncation is visible.
+        let long_path = format!("{}asset.stp", "d/".repeat(45));
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![row_with_path(&long_path)],
+            truncated: false,
+        });
+
+        // On a screen wide enough that the capped grid does not scroll, the
+        // truncated cell renders: an ellipsis appears and the full path does
+        // not.
+        let screen = screen_sized(&app, 200, 30);
+        assert!(screen.contains('…'));
+        assert!(!screen.contains(&long_path));
     }
 
     #[test]

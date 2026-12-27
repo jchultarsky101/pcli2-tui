@@ -52,13 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of pretending to be empty.
 - Tenant-wide text search: `/` opens a floating input box (every key types into
   the query; Enter searches, Esc cancels), and the matches open in a floating
-  results window — a grid like the folder's asset list (Name · Path ·
-  Assembly · Type · Status · Updated, the Name column frozen, horizontal
-  scroll when the window is too narrow) in the API's relevance order. The
-  window says `(more)` when the limit cut the result set short, `r` runs the
-  query again, and Esc closes it back to the folder view. A failed search
-  opens the error overlay on top of the window and `r` retries it; the window
-  says `— search failed —` instead of pretending to have no matches.
+  results window — a grid that is a superset of the folder's asset list
+  (Name · Path · Assembly · Type · Status · Created · Updated · UUID, the Name
+  column frozen, horizontal scroll when the window is too narrow) in the API's
+  relevance order. The Path column grows to the longest match's path — capped,
+  with an ellipsis beyond the cap — so full paths display instead of being
+  silently clipped. The window says `(more)` when the limit cut the result set
+  short, `r` runs the query again, and Esc closes it back to the folder view. A
+  failed search opens the error overlay on top of the window and `r` retries it;
+  the window says `— search failed —` instead of pretending to have no matches.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.
