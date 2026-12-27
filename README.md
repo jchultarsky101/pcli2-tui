@@ -55,6 +55,10 @@ logged in with `pcli2`, the TUI just works.
   a scrollbar) and the Name column stays frozen at the left edge.
 - An activity spinner that animates while an API request is in flight, from the
   moment it is sent until the response is on screen.
+- A modal error overlay when an API call fails: it names the failure, shows the
+  whole message (never truncated), and offers `esc` to dismiss and `r` to
+  retry. Dismissing leaves a header chip (`e` reopens it), and a startup
+  failure is retryable — a network blip recovers without restarting the TUI.
 - Processing status is colour-coded by meaning — finished green, in-flight
   yellow, error red — and assemblies carry a `⚙` icon.
 - Mouse support: click to focus a pane and select a row, the wheel scrolls the
@@ -105,7 +109,8 @@ assets.
 | `s`            | Cycle the asset grid's sort column (asset pane) |
 | `S`            | Reverse the sort direction (asset pane)  |
 | `Tab` / `Shift+Tab` | Switch between the folder and asset panes |
-| `r`            | Refresh the folder tree                 |
+| `r`            | Refresh the folder tree · retry the last failed request |
+| `e`            | Reopen the error overlay for the last failure |
 | `q` / `Ctrl-c` | Quit                                    |
 
 The mouse works too: a click focuses the pane it lands in and selects that row,

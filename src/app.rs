@@ -14,13 +14,23 @@ use uuid::Uuid;
 
 use pcli2::folder_hierarchy::FolderHierarchy;
 
-use crate::api::{ApiCommand, UiMsg};
+use crate::api::{ApiCommand, ErrorOperation, UiMsg};
 use crate::ui::{UiState, asset_row_at, pane_areas, tree_row_at};
 
 /// How far one mouse-wheel notch moves the cursor.
 const WHEEL_STEP: usize = 3;
 /// How many columns `←`/`→` (or a touchpad swipe) scroll the asset grid.
 const H_SCROLL_STEP: u16 = 4;
+
+/// The last failure, kept until a success of the same operation clears it.
+/// The header shows a chip for it and `e` opens the full overlay.
+#[derive(Debug, Clone)]
+pub struct ErrorInfo {
+    /// What failed — the UI names the failure with its label.
+    pub operation: ErrorOperation,
+    /// The raw message, shown whole (word-wrapped) in the overlay.
+    pub message: String,
+}
 
 /// One visible row in the folder tree.
 #[derive(Debug, Clone)]
@@ -149,8 +159,9 @@ pub struct App {
     sort_column: SortColumn,
     sort_desc: bool,
     /// The folder the current `assets` belong to (`None` = tenant root). Used to
-    /// discard stale results when folders are switched quickly.
-    assets_folder: Option<Option<Uuid>>,
+    /// discard stale results when folders are switched quickly. Shared with the
+    /// renderer's tests, which open a folder to check the error overlay.
+    pub(crate) assets_folder: Option<Option<Uuid>>,
     assets_loading: bool,
     asset_cursor: usize,
     /// Horizontal scroll offset of the asset grid, in columns. The grid is
@@ -167,8 +178,12 @@ pub struct App {
     env: Option<String>,
     /// Transient status line text.
     status: String,
-    /// A persistent error, rendered prominently until the next success.
-    error: Option<String>,
+    /// The last failure, shown as a header chip until a success of the same
+    /// operation clears it. `e` opens the full overlay for it.
+    error: Option<ErrorInfo>,
+    /// True while the error overlay is open. The overlay is modal: it takes
+    /// every key except quit and retry, and the mouse is ignored.
+    error_overlay: bool,
     /// True until the first folder tree has arrived.
     loading: bool,
     /// True while an API request is in flight — from the moment a command is
@@ -204,6 +219,7 @@ impl App {
             env: None,
             status: "Connecting to Physna...".to_string(),
             error: None,
+            error_overlay: false,
             loading: true,
             request_in_flight: true,
             request_label: "Connecting".to_string(),
@@ -276,8 +292,35 @@ impl App {
         &self.status
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    /// The last failure, if any (drives the header chip and the overlay).
+    pub fn error(&self) -> Option<&ErrorInfo> {
+        self.error.as_ref()
+    }
+
+    /// True while the error overlay is open.
+    pub fn error_overlay_open(&self) -> bool {
+        self.error_overlay
+    }
+
+    /// True when the last failure was an asset listing — the asset pane uses
+    /// this to say "load failed" instead of pretending to be empty.
+    pub fn assets_load_failed(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|e| e.operation == ErrorOperation::ListingAssets)
+    }
+
+    /// True when the folder tree itself could not be loaded — the tree pane
+    /// uses this to say "load failed" instead of showing an empty tree.
+    pub fn tree_load_failed(&self) -> bool {
+        matches!(
+            self.error.as_ref().map(|e| e.operation),
+            Some(
+                ErrorOperation::Connecting
+                    | ErrorOperation::LoadingTree
+                    | ErrorOperation::RefreshingTree
+            )
+        )
     }
 
     /// True while an API request is in flight (drives the header spinner).
@@ -356,6 +399,27 @@ impl App {
     /// Fold a key event into state, sending any resulting API commands. Returns
     /// `true` when the app should quit.
     pub fn handle_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        // The error overlay is modal: it takes every key except quit and
+        // retry. Navigation underneath stays frozen until it is dismissed.
+        if self.error_overlay {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('e') | KeyCode::Enter => {
+                    self.error_overlay = false;
+                }
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('r') => self.retry(cmd_tx),
+                _ => {}
+            }
+            return false;
+        }
+
         // Global keys first.
         match key.code {
             KeyCode::Char('q') => {
@@ -367,10 +431,13 @@ impl App {
                 return true;
             }
             KeyCode::Char('r') => {
-                let _ = cmd_tx.send(ApiCommand::RefreshTree);
-                self.status = "Refreshing folder tree...".to_string();
-                self.request_in_flight = true;
-                self.request_label = "Refreshing tree".to_string();
+                self.retry(cmd_tx);
+                return false;
+            }
+            // The header chip's "e to view": reopen the overlay for the last
+            // failure.
+            KeyCode::Char('e') if self.error.is_some() => {
+                self.error_overlay = true;
                 return false;
             }
             _ => {}
@@ -381,6 +448,32 @@ impl App {
             Focus::Assets => self.handle_assets_key(key),
         }
         false
+    }
+
+    /// Re-send the failed request: the failed listing if that is what failed,
+    /// else a tree refresh. A refresh also retries a startup that never
+    /// succeeded — the worker decides what a refresh means in its state.
+    fn retry(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        match self.error.as_ref().map(|e| e.operation) {
+            Some(ErrorOperation::ListingAssets) => {
+                self.status = "Loading assets...".to_string();
+                self.request_label = "Loading assets".to_string();
+                // Re-list the folder that is open (None = the tenant root).
+                let _ = cmd_tx.send(ApiCommand::ListAssets(self.assets_folder.flatten()));
+            }
+            Some(op) if op.is_startup() => {
+                self.status = "Connecting to Physna...".to_string();
+                self.request_label = "Connecting".to_string();
+                let _ = cmd_tx.send(ApiCommand::RefreshTree);
+            }
+            _ => {
+                self.status = "Refreshing folder tree...".to_string();
+                self.request_label = "Refreshing tree".to_string();
+                let _ = cmd_tx.send(ApiCommand::RefreshTree);
+            }
+        }
+        self.request_in_flight = true;
+        self.error_overlay = false;
     }
 
     fn handle_tree_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) {
@@ -495,7 +588,10 @@ impl App {
             UiMsg::InitOk { tenant_name, env } => {
                 self.tenant_name = Some(tenant_name);
                 self.env = Some(env);
+                // A startup that reached this point is healthy: whatever it
+                // failed at before, the failure is over.
                 self.error = None;
+                self.error_overlay = false;
                 self.status = "Connected".to_string();
             }
             UiMsg::TreeLoaded { hierarchy } => {
@@ -503,7 +599,12 @@ impl App {
                 self.rebuild_rows();
                 self.loading = false;
                 self.request_in_flight = false;
-                self.error = None;
+                // A tree (or startup) failure is cleared by a tree that
+                // arrives; an asset-listing failure is unrelated and stays.
+                if !self.assets_load_failed() {
+                    self.error = None;
+                    self.error_overlay = false;
+                }
                 self.status = format!("{} top-level folders", self.count_roots());
             }
             UiMsg::AssetsLoaded { folder, rows } => {
@@ -515,13 +616,19 @@ impl App {
                     self.asset_cursor = 0;
                     self.asset_h_scroll = 0;
                     self.request_in_flight = false;
-                    self.error = None;
+                    // A listing failure is cleared by a listing that arrives.
+                    if self.assets_load_failed() {
+                        self.error = None;
+                        self.error_overlay = false;
+                    }
                     self.status = format!("{} assets", self.assets.len());
                 }
             }
-            UiMsg::Error(message) => {
-                self.error = Some(message.clone());
-                self.status = message;
+            UiMsg::Error { operation, message } => {
+                self.error = Some(ErrorInfo { operation, message });
+                // The overlay opens by itself and takes the keys until it is
+                // dismissed; the request that failed is no longer in flight.
+                self.error_overlay = true;
                 self.loading = false;
                 self.assets_loading = false;
                 self.request_in_flight = false;
@@ -574,6 +681,10 @@ impl App {
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
+        // The error overlay is modal: the mouse is ignored while it is open.
+        if self.error_overlay {
+            return;
+        }
         let (tree_area, assets_area) = pane_areas(area);
         let position = Position {
             x: mouse.column,
@@ -1255,5 +1366,167 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Char('l')), &tx);
         assert_eq!(app.active_folder_uuid(), Some(uuids["zeta"]));
+    }
+
+    #[test]
+    fn error_overlay_opens_by_takes_the_keys() {
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "connection reset by peer (os error 54)".to_string(),
+        });
+
+        // The overlay opens by itself and the failure is kept whole.
+        assert!(app.error_overlay_open());
+        let error = app.error().expect("an error is kept");
+        assert_eq!(error.operation, ErrorOperation::ListingAssets);
+        assert_eq!(error.message, "connection reset by peer (os error 54)");
+        // The failed request is no longer in flight.
+        assert!(!app.request_in_flight());
+
+        // The overlay is modal: navigation keys are ignored.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cursor = app.cursor();
+        app.handle_key(key(KeyCode::Char('j')), &tx);
+        assert_eq!(app.cursor(), cursor);
+        app.handle_key(key(KeyCode::Tab), &tx);
+        assert_eq!(app.focus(), Focus::Tree);
+    }
+
+    #[test]
+    fn esc_dismisses_and_e_reopens() {
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::RefreshingTree,
+            message: "Could not refresh the folder tree: down".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Esc dismisses the overlay; the chip stays (the error is kept).
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.error_overlay_open());
+        assert!(app.error().is_some());
+
+        // `e` reopens the overlay.
+        app.handle_key(key(KeyCode::Char('e')), &tx);
+        assert!(app.error_overlay_open());
+    }
+
+    #[test]
+    fn retry_resends_the_failed_request() {
+        // A failed listing retries with a listing of the folder that is open.
+        let (hierarchy, uuids) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('j')), &tx); // alpha
+        app.handle_key(key(KeyCode::Char('l')), &tx); // open it
+        rx.try_recv().ok(); // discard the ListAssets the open sent
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "Could not list assets: down".to_string(),
+        });
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::ListAssets(folder)) => {
+                assert_eq!(folder, Some(uuids["alpha"]))
+            }
+            other => panic!("expected ListAssets(alpha), got {other:?}"),
+        }
+        // The retry closes the overlay and runs the spinner.
+        assert!(!app.error_overlay_open());
+        assert!(app.request_in_flight());
+
+        // A tree failure retries with a refresh.
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::RefreshingTree,
+            message: "Could not refresh the folder tree: down".to_string(),
+        });
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::RefreshTree) => {}
+            other => panic!("expected RefreshTree, got {other:?}"),
+        }
+
+        // A startup failure also retries with a refresh; the worker re-runs
+        // the whole startup sequence in that state.
+        let mut app = App::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::Connecting,
+            message: "Could not connect to Physna: down".to_string(),
+        });
+        app.handle_key(key(KeyCode::Char('r')), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::RefreshTree) => {}
+            other => panic!("expected RefreshTree, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn success_clears_the_matching_error() {
+        // A tree that arrives clears a tree/startup failure...
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::RefreshingTree,
+            message: "down".to_string(),
+        });
+        let (hierarchy, _) = build_fixture();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        assert!(app.error().is_none());
+        assert!(!app.error_overlay_open());
+
+        // ...but not an asset-listing failure (unrelated operation).
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "down".to_string(),
+        });
+        let (hierarchy, _) = build_fixture();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        assert!(app.assets_load_failed());
+
+        // A listing that arrives clears the listing failure.
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "down".to_string(),
+        });
+        let folder: Option<Uuid> = None; // the tenant root
+        app.assets_folder = Some(folder);
+        app.handle_msg(UiMsg::AssetsLoaded {
+            folder,
+            rows: vec![asset("a")],
+        });
+        assert!(app.error().is_none());
+    }
+
+    #[test]
+    fn mouse_is_ignored_while_the_overlay_is_open() {
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "down".to_string(),
+        });
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+        let ui = UiState::default();
+
+        // A click and a wheel both do nothing while the overlay is open.
+        let cursor = app.cursor();
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+        app.handle_mouse(
+            mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
     }
 }

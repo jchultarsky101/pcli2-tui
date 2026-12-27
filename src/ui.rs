@@ -11,13 +11,14 @@ use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{
-        Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, StatefulWidget, Table, TableState,
+        Block, Borders, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, StatefulWidget, Table, TableState, Wrap,
     },
 };
 
+use crate::api::ErrorOperation;
 use crate::app::{App, Focus, SortColumn};
 
 /// The focused pane's border and the folder you are in.
@@ -81,6 +82,11 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     render_tree(frame, app, tree_area, state);
     render_assets(frame, app, assets_area, state);
     render_footer(frame, app, areas[3]);
+
+    // The error overlay is drawn last, on top of everything: it is modal.
+    if app.error_overlay_open() {
+        render_error_overlay(frame, app, frame.area());
+    }
 }
 
 /// The two pane rectangles for a terminal area. Shared by the renderer and the
@@ -143,8 +149,10 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     // The right-hand slot carries one thing at a time: a persistent error, the
     // in-flight spinner, or the quiet status.
     if let Some(error) = app.error() {
+        // The chip names the failure and points at `e`; the full message lives
+        // in the overlay, never truncated into this one line.
         spans.push(Span::styled(
-            format!("   ✗ {error}"),
+            format!("   ✗ {} failed · e to view", error.operation.label()),
             Style::default().fg(Color::Red),
         ));
     } else if app.request_in_flight() {
@@ -165,6 +173,106 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 /// The spinner glyph for the current animation frame.
 fn spinner_glyph(app: &App) -> &'static str {
     SPINNER_FRAMES[app.spinner_frame() % SPINNER_FRAMES.len()]
+}
+
+/// The error overlay: a centred, red-bordered panel that names the failure,
+/// shows the whole message (word-wrapped, never truncated), the folder it
+/// happened in (for a listing), and the keys that dismiss or retry it. It is
+/// modal — while it is open the app ignores every other key and the mouse, and
+/// both panes fade back so the overlay is the only bright thing on screen.
+fn render_error_overlay(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(error) = app.error() else {
+        return;
+    };
+
+    // The box: a fixed width, as tall as the wrapped message needs. One column
+    // of padding on each side keeps the text off the border.
+    let width = 62.min(area.width.saturating_sub(2));
+    let message_lines = wrapped_line_count(&error.message, width.saturating_sub(4) as usize);
+    let has_folder = error.operation == ErrorOperation::ListingAssets;
+    // Two borders, plus a blank line, the message, a blank line, the folder
+    // line (only for a listing), a blank line and the key hints.
+    let height = (message_lines + 6 + usize::from(has_folder))
+        .min(area.height.saturating_sub(2) as usize) as u16;
+    // Centre the box in the terminal.
+    let overlay = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(" ⚠ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                format!("{} failed ", error.operation.label()),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .padding(Padding::horizontal(1));
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(error.message.clone()),
+        Line::from(""),
+    ];
+    if has_folder {
+        lines.push(Line::from(vec![
+            Span::styled("Folder:", Style::default().fg(MUTED)),
+            Span::raw(format!("  {}", app.active_folder_path())),
+        ]));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" dismiss · "),
+        Span::styled("r", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" retry · "),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ]));
+
+    // Clear the box's area first so the panes behind it do not show through the
+    // blank lines — the overlay is an opaque popup, not a transparent overlay.
+    frame.render_widget(Clear, overlay);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        overlay,
+    );
+}
+
+/// How many lines `message` takes when word-wrapped at `width` columns — the
+/// overlay sizes itself to the message so nothing is ever truncated. Words
+/// longer than the width are split (as [`Wrap`] does), and hard newlines start
+/// a new line.
+fn wrapped_line_count(message: &str, width: usize) -> usize {
+    if width == 0 {
+        return message.split('\n').count().max(1);
+    }
+    message
+        .split('\n')
+        .map(|segment| {
+            let mut lines = 1;
+            let mut current = 0;
+            for word in segment.split_whitespace() {
+                let len = word.chars().count();
+                if current == 0 {
+                    current = len.min(width);
+                } else if current + 1 + len <= width {
+                    current += 1 + len;
+                } else {
+                    lines += 1;
+                    current = len.min(width);
+                }
+            }
+            lines
+        })
+        .sum()
 }
 
 /// The "you are here" line: the tenant root followed by the path of the folder
@@ -219,7 +327,9 @@ fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
-    let focused = app.focus() == Focus::Tree;
+    // While the error overlay is open both panes fade back: the overlay is the
+    // only bright thing on screen (the app's focus-by-dimming language).
+    let focused = app.focus() == Focus::Tree && !app.error_overlay_open();
     let block = Block::default()
         .title(tree_title(app))
         .borders(Borders::ALL)
@@ -230,6 +340,12 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             Paragraph::new(format!("  {} Loading folder tree...", spinner_glyph(app))).block(block),
             area,
         );
+        return;
+    }
+    if app.rows().is_empty() && app.tree_load_failed() {
+        // The tree could not be loaded: say so, instead of an empty tree that
+        // looks like a tenant with no folders.
+        frame.render_widget(Paragraph::new("  — load failed —").block(block), area);
         return;
     }
 
@@ -314,7 +430,9 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 }
 
 fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
-    let focused = app.focus() == Focus::Assets;
+    // While the error overlay is open both panes fade back: the overlay is the
+    // only bright thing on screen (the app's focus-by-dimming language).
+    let focused = app.focus() == Focus::Assets && !app.error_overlay_open();
     let total = app.assets().len();
     // ` Assets /Ralph · 1 / 35 ` — the folder whose assets are shown, then the
     // cursor position, matching the tree title's ` Folders 1 / 211 ` shape.
@@ -340,7 +458,13 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
         return;
     }
     if app.assets().is_empty() {
-        frame.render_widget(Paragraph::new("  (no assets)").block(block), area);
+        // A failed listing must not masquerade as an empty folder: say so.
+        let text = if app.assets_load_failed() {
+            "  — load failed —"
+        } else {
+            "  (no assets)"
+        };
+        frame.render_widget(Paragraph::new(text).block(block), area);
         return;
     }
 
@@ -586,4 +710,78 @@ fn status_color(status: &str) -> Color {
 fn format_date(iso: Option<&str>) -> String {
     iso.map(|stamp| stamp.split('T').next().unwrap_or(stamp).to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::api::UiMsg;
+
+    /// Render the app onto an off-screen buffer and return the screen as
+    /// strings, so a test can assert on what the user would actually see.
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, &mut UiState::default()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut lines = Vec::new();
+        for y in 0..buffer.area.height {
+            lines.push(
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect::<String>(),
+            );
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn error_overlay_shows_the_failure_and_keys() {
+        let mut app = App::new();
+        app.assets_folder = Some(None); // the tenant root, for the folder line
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "Could not list assets: connection reset (os error 54)".to_string(),
+        });
+
+        let screen = screen(&app);
+        // The overlay names the failure, shows the whole message, the folder,
+        // and the keys.
+        assert!(screen.contains("Listing assets failed"));
+        assert!(screen.contains("Could not list assets: connection reset"));
+        assert!(screen.contains("Folder:"));
+        assert!(screen.contains("esc dismiss"));
+        assert!(screen.contains("r retry"));
+        // The header keeps the chip, pointing at `e`.
+        assert!(screen.contains("✗ Listing assets failed · e to view"));
+    }
+
+    #[test]
+    fn no_overlay_without_an_error() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded {
+            hierarchy: pcli2::folder_hierarchy::FolderHierarchy {
+                nodes: std::collections::HashMap::new(),
+                root_uuids: vec![],
+            },
+        });
+        let screen = screen(&app);
+        assert!(!screen.contains("failed"));
+        assert!(!screen.contains("esc dismiss"));
+    }
+
+    #[test]
+    fn failed_listing_says_so_instead_of_no_assets() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "down".to_string(),
+        });
+        // Dismiss the overlay: the pane underneath must not pretend to be empty.
+        let screen = screen(&app);
+        assert!(screen.contains("— load failed —"));
+    }
 }

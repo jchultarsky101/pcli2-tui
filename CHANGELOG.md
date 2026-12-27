@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An activity spinner (braille dots) that animates in the header and the panes
   while an API request is in flight, from the moment it is sent until the
   response is rendered.
+- A modal error overlay: when an API call fails, a red-bordered panel opens by
+  itself naming the failure ("Listing assets failed"), showing the whole
+  message word-wrapped (never truncated), the folder it happened in, and the
+  keys that dismiss (`esc`) or retry (`r`) it. The background panes fade back.
+  Dismissing leaves a header chip (`✗ Listing assets failed · e to view`) so
+  the failure is never silently lost; `e` reopens the overlay. The worker's
+  startup sequence is retryable, so a network blip — or signing in with
+  `pcli2 auth login` in another shell and pressing `r` — recovers without
+  restarting the TUI. A pane whose listing failed says `— load failed —`
+  instead of pretending to be empty.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.
