@@ -15,7 +15,7 @@ use uuid::Uuid;
 use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, UiMsg};
-use crate::ui::{asset_row_at, pane_areas, tree_row_at};
+use crate::ui::{UiState, asset_row_at, pane_areas, tree_row_at};
 
 /// How far one mouse-wheel notch moves the cursor.
 const WHEEL_STEP: usize = 3;
@@ -517,9 +517,10 @@ impl App {
     /// Fold a mouse event into state. A click focuses the pane it lands in and
     /// moves that pane's cursor to the row clicked; the wheel scrolls the pane
     /// under the pointer (or the focused pane when the pointer is over chrome);
-    /// a horizontal swipe scrolls the asset grid. Geometry comes from
-    /// [`crate::ui`], so a click lands where the panes are actually drawn.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+    /// a horizontal swipe scrolls the asset grid. Geometry and the lists' scroll
+    /// offsets come from [`crate::ui`], so a click lands on the row actually
+    /// under the pointer — including when that pane is scrolled.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
         let (tree_area, assets_area) = pane_areas(area);
         let position = Position {
             x: mouse.column,
@@ -532,12 +533,14 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if over_tree {
                     self.focus = Focus::Tree;
-                    if let Some(index) = tree_row_at(tree_area, mouse.row) {
+                    if let Some(index) = tree_row_at(tree_area, mouse.row, ui.tree_list.offset()) {
                         self.cursor = index.min(self.rows.len().saturating_sub(1));
                     }
                 } else if over_assets {
                     self.focus = Focus::Assets;
-                    if let Some(index) = asset_row_at(assets_area, mouse.row) {
+                    if let Some(index) =
+                        asset_row_at(assets_area, mouse.row, ui.asset_table.offset())
+                    {
                         self.asset_cursor = index.min(self.assets.len().saturating_sub(1));
                     }
                 }
@@ -976,6 +979,7 @@ mod tests {
         let mut app = loaded_app();
         let area = Rect::new(0, 0, 120, 40);
         let (tree_area, assets_area) = pane_areas(area);
+        let ui = UiState::default();
         app.assets = vec![asset("a"), asset("b"), asset("c")];
 
         // The tree list body starts one row below the top border; the third
@@ -983,6 +987,7 @@ mod tests {
         app.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 3),
             area,
+            &ui,
         );
         assert_eq!(app.focus(), Focus::Tree);
         assert_eq!(app.cursor(), 2);
@@ -996,9 +1001,29 @@ mod tests {
                 assets_area.y + 3,
             ),
             area,
+            &ui,
         );
         assert_eq!(app.focus(), Focus::Assets);
         assert_eq!(app.asset_cursor(), 1);
+    }
+
+    #[test]
+    fn mouse_click_on_a_scrolled_list_selects_the_visible_row() {
+        let mut app = loaded_app();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+        // The list is scrolled so the first visible row is index 2 (as if the
+        // user had wheeled down). A click on the first visible screen row must
+        // select index 2, not index 0.
+        let mut ui = UiState::default();
+        *ui.tree_list.offset_mut() = 2;
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 1),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), 2);
     }
 
     #[test]
@@ -1006,11 +1031,20 @@ mod tests {
         let mut app = loaded_app();
         let area = Rect::new(0, 0, 120, 40);
         let (tree_area, _) = pane_areas(area);
+        let ui = UiState::default();
 
         // Rows are /, alpha, mid, zeta (4 rows): one notch down, then up.
-        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2), area);
+        app.handle_mouse(
+            mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
         assert_eq!(app.cursor(), WHEEL_STEP);
-        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, tree_area.y + 2), area);
+        app.handle_mouse(
+            mouse(MouseEventKind::ScrollUp, 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
         assert_eq!(app.cursor(), 0);
     }
 

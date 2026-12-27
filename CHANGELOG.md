@@ -44,3 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.
 - `examples/smoke.rs`: read-only check that drives the PCLI2 library end to end
   (configuration, credentials, tenant, folder hierarchy, asset listing).
+
+### Fixed
+- Mouse clicks on a scrolled pane select the row actually under the pointer. The
+  folder tree and asset grid auto-scroll to their selection and record where they
+  scrolled to, but the hit-testing ignored that offset, so clicking a visible row
+  in a scrolled list resolved to the wrong row (often the top of the list). The
+  widgets' scroll state is now kept across frames and added to the click's row
+  before clamping.

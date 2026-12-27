@@ -75,13 +75,16 @@ fn event_loop(
     cmd_tx: &mpsc::UnboundedSender<ApiCommand>,
     result_rx: &mut mpsc::UnboundedReceiver<UiMsg>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The lists' scroll/selection state, kept across frames so a mouse click
+    // can be mapped back to the row it landed on.
+    let mut ui_state = ui::UiState::default();
     loop {
         // Keep a PageUp/PageDown jump about one screenful of the tree pane.
         if let Ok((_, height)) = size() {
             app.set_page_size(ui::page_size(height));
         }
 
-        terminal.draw(|frame| ui::render(frame, app))?;
+        terminal.draw(|frame| ui::render(frame, app, &mut ui_state))?;
 
         // Fold in any API results that arrived since the last frame.
         while let Ok(msg) = result_rx.try_recv() {
@@ -105,7 +108,7 @@ fn event_loop(
                 }
                 Event::Mouse(mouse) => {
                     if let Ok((width, height)) = size() {
-                        app.handle_mouse(mouse, Rect::new(0, 0, width, height));
+                        app.handle_mouse(mouse, Rect::new(0, 0, width, height), &ui_state);
                     }
                 }
                 _ => {}

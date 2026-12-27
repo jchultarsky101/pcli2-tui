@@ -42,7 +42,20 @@ pub fn page_size(terminal_height: u16) -> usize {
     terminal_height.saturating_sub(5) as usize
 }
 
-pub fn render(frame: &mut Frame, app: &App) {
+/// The scroll/selection state of the two list-like widgets, kept across frames
+/// so a mouse click can be mapped back to the row it landed on. Both widgets
+/// auto-scroll to their selection and record where they scrolled to in
+/// `offset`; without that offset a click on a scrolled list resolves to the
+/// wrong row.
+#[derive(Debug, Default)]
+pub struct UiState {
+    /// The folder tree's list state (its `offset` is the first visible row).
+    pub tree_list: ListState,
+    /// The asset grid's table state (its `offset` is the first visible row).
+    pub asset_table: TableState,
+}
+
+pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     let areas = Layout::vertical([
         Constraint::Length(1), // header
         Constraint::Length(1), // breadcrumb
@@ -55,8 +68,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_breadcrumb(frame, app, areas[1]);
 
     let (tree_area, assets_area) = pane_areas(frame.area());
-    render_tree(frame, app, tree_area);
-    render_assets(frame, app, assets_area);
+    render_tree(frame, app, tree_area, state);
+    render_assets(frame, app, assets_area, state);
     render_footer(frame, app, areas[3]);
 }
 
@@ -77,23 +90,26 @@ pub fn pane_areas(area: Rect) -> (Rect, Rect) {
 }
 
 /// The folder-tree row a click at `row` selects, or `None` when the row is a
-/// border rather than list body. The caller clamps the index to the rows.
-pub fn tree_row_at(pane: Rect, row: u16) -> Option<usize> {
+/// border rather than list body. `offset` is the tree list's first visible row
+/// (see [`UiState::tree_list`]), so a click on a scrolled list resolves to the
+/// row actually under the pointer. The caller clamps the index to the rows.
+pub fn tree_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
     // The top border is row `pane.y` and the bottom border is
     // `pane.y + pane.height - 1`; anything between is a list row.
-    let index = row.checked_sub(pane.y + 1)? as usize;
-    (row < pane.y + pane.height.saturating_sub(1)).then_some(index)
+    let in_view = row.checked_sub(pane.y + 1)? as usize;
+    (row < pane.y + pane.height.saturating_sub(1)).then_some(in_view + offset)
 }
 
 /// The asset-grid row a click at `row` selects, or `None` when the row is a
-/// border, the pane title, or the table's header row rather than an asset. The
-/// caller clamps the index to the assets.
-pub fn asset_row_at(pane: Rect, row: u16) -> Option<usize> {
+/// border, the pane title, or the table's header row rather than an asset.
+/// `offset` is the asset table's first visible row (see [`UiState::asset_table`]).
+/// The caller clamps the index to the assets.
+pub fn asset_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
     // The top border is row `pane.y`, the table header is `pane.y + 1`, and
     // the bottom border is `pane.y + pane.height - 1`; anything between is an
     // asset row.
-    let index = row.checked_sub(pane.y + 2)? as usize;
-    (row < pane.y + pane.height.saturating_sub(1)).then_some(index)
+    let in_view = row.checked_sub(pane.y + 2)? as usize;
+    (row < pane.y + pane.height.saturating_sub(1)).then_some(in_view + offset)
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -178,7 +194,7 @@ fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
+fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let focused = app.focus() == Focus::Tree;
     let block = Block::default()
         .title(tree_title(app))
@@ -249,13 +265,14 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut state = ListState::default();
+    // The list state is kept across frames (ui.tree_list) so its scroll offset
+    // survives and a mouse click can be mapped back to the row it hit.
     if !items.is_empty() {
-        state.select(Some(app.cursor().min(items.len() - 1)));
+        ui.tree_list.select(Some(app.cursor().min(items.len() - 1)));
     }
 
     let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, list_area, &mut state);
+    frame.render_stateful_widget(list, list_area, &mut ui.tree_list);
 
     if scrollable {
         let bar_area = Rect {
@@ -272,7 +289,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
+fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let focused = app.focus() == Focus::Assets;
     let total = app.assets().len();
     let mut title = format!(" Assets: {} ", app.active_folder_path());
@@ -369,9 +386,11 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(DATE_WIDTH),
     ];
 
-    let mut state = TableState::default();
+    // The table state is kept across frames (ui.asset_table) so its scroll
+    // offset survives and a mouse click can be mapped back to the row it hit.
     if !rows.is_empty() {
-        state.select(Some(app.asset_cursor().min(rows.len() - 1)));
+        ui.asset_table
+            .select(Some(app.asset_cursor().min(rows.len() - 1)));
     }
 
     let table = Table::new(rows, widths)
@@ -384,7 +403,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
         // scroll offset — into the frame.
         let natural = Rect::new(0, 0, natural_width, table_area.height);
         let mut scratch = Buffer::empty(natural);
-        table.render(natural, &mut scratch, &mut state);
+        table.render(natural, &mut scratch, &mut ui.asset_table);
         let dest = frame.buffer_mut();
         for row in 0..table_area.height {
             for col in 0..table_area.width {
@@ -397,7 +416,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     } else {
-        frame.render_stateful_widget(table, table_area, &mut state);
+        frame.render_stateful_widget(table, table_area, &mut ui.asset_table);
     }
 
     if v_scrollable {
