@@ -22,3 +22,6 @@ ratatui = "0.30"
 # Pinned to the crossterm line ratatui 0.30 uses (via ratatui-crossterm 0.1),
 # so the terminal state and event loop share one crossterm instance.
 crossterm = "0.29"
+# System clipboard, for copying an asset's fields (`y`). Cross-platform: the
+# native pasteboard on macOS, the selection on X11/Wayland, etc.
+arboard = "3"

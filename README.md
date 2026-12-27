@@ -64,6 +64,9 @@ logged in with `pcli2`, the TUI just works.
   is a superset of the folder's asset list, with the folder path each match
   lives in (grown to display the full path). `r` runs the query again, `esc`
   closes the window.
+- Details popup: `d` shows the selected asset's every field — one per line,
+  with the full path never truncated — and `y` copies the same text to the
+  system clipboard.
 - Processing status is colour-coded by meaning — finished green, in-flight
   yellow, error red — and assemblies carry a `⚙` icon.
 - Mouse support: click to focus a pane and select a row, the wheel scrolls the
@@ -115,6 +118,8 @@ assets.
 | `S`            | Reverse the sort direction (asset pane)  |
 | `Tab` / `Shift+Tab` | Switch between the folder and asset panes |
 | `/`            | Open the search input box (search the whole tenant) |
+| `d`            | Open the details popup for the selected asset |
+| `y`            | Copy the details popup's fields to the clipboard (while it is open) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
 | `q` / `Ctrl-c` | Quit                                    |
@@ -142,8 +147,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [x] Mouse support (click to focus/select, wheel to scroll)
 - [ ] Theming (colour palette configurable)
 - [ ] Tenant switching
-- [ ] Asset search and filtering
-- [ ] Asset details and thumbnails
+- [x] Tenant-wide text search
+- [ ] Geometric part-to-part search
+- [x] Asset details popup with clipboard copy
 - [ ] Upload / download from the TUI
 
 ## License

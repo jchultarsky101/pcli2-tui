@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   short, `r` runs the query again, and Esc closes it back to the folder view. A
   failed search opens the error overlay on top of the window and `r` retries it;
   the window says `— search failed —` instead of pretending to have no matches.
+- Details popup and clipboard copy: `d` opens a centred panel with the selected
+  asset's every field — Name, UUID, Path, Assembly, Type, Status, Created,
+  Updated, one per line, the full path never truncated (it wraps when it
+  outgrows the terminal). It opens from the asset grid or from an open search
+  results window; `y` copies the same text to the system clipboard and the
+  status line reports the outcome; Esc closes it.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

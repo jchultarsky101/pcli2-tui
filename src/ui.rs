@@ -94,10 +94,14 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     render_footer(frame, app, areas[3]);
 
     // The overlays are drawn last, on top of everything: they are modal. The
-    // error overlay wins over the search windows (a failed search opens it on
-    // top of the results window); the two search windows are exclusive.
+    // error overlay wins over the rest (a failed search opens it on top of
+    // the results window); the details popup can be opened from either the
+    // folder view or the results window, so it floats over both; the two
+    // search windows are exclusive.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
+    } else if app.detail_open() {
+        render_detail_popup(frame, app, frame.area());
     } else if app.search_results_open() {
         render_search_results(frame, app, frame.area(), state);
     } else if app.search_input_open() {
@@ -277,18 +281,105 @@ fn wrapped_line_count(message: &str, width: usize) -> usize {
             let mut current = 0;
             for word in segment.split_whitespace() {
                 let len = word.chars().count();
-                if current == 0 {
-                    current = len.min(width);
+                if len > width {
+                    // The word cannot finish the current line, and the split
+                    // consumes as many lines as it needs; whatever follows
+                    // starts fresh.
+                    if current > 0 {
+                        lines += 1;
+                    }
+                    lines += len.div_ceil(width) - 1;
+                    current = 0;
+                } else if current == 0 {
+                    current = len;
                 } else if current + 1 + len <= width {
                     current += 1 + len;
                 } else {
                     lines += 1;
-                    current = len.min(width);
+                    current = len;
                 }
             }
             lines
         })
         .sum()
+}
+
+/// The details popup: the selected asset's every field, one per line, in a
+/// centred panel — the TUI's answer to a hover card, and the one place a full
+/// path is guaranteed to be readable. It floats over whatever opened it (the
+/// folder grid or the search results window) and is modal: `y` copies the
+/// fields to the clipboard, Esc closes, q quits.
+fn render_detail_popup(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(detail) = app.detail() else {
+        return;
+    };
+
+    // The panel sizes itself to the content so nothing is ever truncated: the
+    // longest `Label: value` line sets the width (one column of padding on
+    // each side, as in the error overlay). A value that still outgrows the
+    // terminal wraps, like the overlay's message.
+    let fields = detail.lines();
+    let content_width = fields
+        .iter()
+        .map(|(label, value)| label.len() + 2 + value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (content_width + 4).min(area.width.saturating_sub(2) as usize) as u16;
+    let inner_width = width.saturating_sub(4) as usize;
+    // The fields, a blank line, the key hints, and two borders.
+    let height = (fields
+        .iter()
+        .map(|(label, value)| wrapped_line_count(&format!("{label}: {value}"), inner_width))
+        .sum::<usize>()
+        + 4)
+    .min(area.height.saturating_sub(2) as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(" Asset details ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // Clear the panel's area first: the panes behind it must not show
+    // through, in any state.
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = fields
+        .iter()
+        .map(|(label, value)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{label}:"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(" {value}")),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("y", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" copy · "),
+        Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" close · "),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 /// The search input box: a small centred panel that opens on `/`. Every key
@@ -615,7 +706,10 @@ fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
 fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
-    let dimmed = app.error_overlay_open() || app.search_input_open() || app.search_results_open();
+    let dimmed = app.error_overlay_open()
+        || app.detail_open()
+        || app.search_input_open()
+        || app.search_results_open();
     let focused = app.focus() == Focus::Tree && !dimmed;
     let block = Block::default()
         .title(tree_title(app))
@@ -719,7 +813,10 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
-    let dimmed = app.error_overlay_open() || app.search_input_open() || app.search_results_open();
+    let dimmed = app.error_overlay_open()
+        || app.detail_open()
+        || app.search_input_open()
+        || app.search_results_open();
     let focused = app.focus() == Focus::Assets && !dimmed;
     let total = app.assets().len();
     // ` Assets /Ralph · 1 / 35 ` — the folder whose assets are shown, then the
@@ -940,6 +1037,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // open its own hints replace the pane's.
     let hints: &[(&str, &str)] = if app.search_input_open() {
         &[("Enter", "search"), ("Esc", "cancel")]
+    } else if app.detail_open() {
+        &[("y", "copy"), ("Esc", "close"), ("q", "quit")]
     } else if app.search_results_open() {
         &[
             ("j/k", "move"),
@@ -1340,5 +1439,73 @@ mod tests {
         let failed_screen = screen(&app);
         assert!(failed_screen.contains("— search failed —"));
         assert!(!failed_screen.contains("(no matches)"));
+    }
+
+    #[test]
+    fn details_popup_shows_every_field_and_keys() {
+        // Open the search results window with one match, then the popup.
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "rivet".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![row_with_path("/0_WEBINAR_DEMO/rivet.glb")],
+            truncated: false,
+        });
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+
+        let screen = screen_sized(&app, 100, 24);
+        // The popup names itself and shows the fields that exist, one per
+        // line — the same text `y` copies.
+        assert!(screen.contains("Asset details"));
+        assert!(screen.contains("Name: rivet.glb"));
+        assert!(screen.contains("Path: /0_WEBINAR_DEMO/rivet.glb"));
+        assert!(screen.contains("Status: finished"));
+        // The keys that act on it.
+        assert!(screen.contains("y copy"));
+        assert!(screen.contains("Esc close"));
+        // The footer carries the popup's hints, not the pane's.
+        assert!(!screen.contains("switch pane"));
+    }
+
+    #[test]
+    fn details_popup_never_truncates_a_long_path() {
+        // A path that outgrows the terminal wraps inside the panel instead of
+        // being clipped or ellipsized (the grids ellipsize; the popup does
+        // not — reading a full path is the point of it).
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "rivet".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        let long_path = format!("/{}", "deep/".repeat(30));
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![row_with_path(&long_path)],
+            truncated: false,
+        });
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+
+        let screen = screen_sized(&app, 80, 24);
+        assert!(screen.contains("Path:"));
+        assert!(!screen.contains('…'), "the popup never ellipsizes");
+    }
+
+    #[test]
+    fn wrapped_line_count_splits_words_longer_than_the_width() {
+        // A word longer than the width is split (as Wrap does), not clipped.
+        assert_eq!(wrapped_line_count("aaaa", 2), 2);
+        // A label plus an over-long word: the label's line, then the split.
+        assert_eq!(wrapped_line_count("Path: aaaa", 2), 4);
+        // Normal words are unaffected.
+        assert_eq!(wrapped_line_count("one two three", 7), 2);
+        // "three" outgrows the width here and splits, like Wrap does.
+        assert_eq!(wrapped_line_count("one two three", 4), 4);
     }
 }

@@ -97,6 +97,93 @@ pub struct SearchRow {
     pub updated_at: Option<String>,
 }
 
+/// Every field of one asset, for the details popup (`d`) and the clipboard
+/// (`y`). Built from whichever grid the asset came from: a folder row carries
+/// no path (the folder it lives in is already on screen), a search row
+/// carries the tenant-wide path.
+#[derive(Debug, Clone)]
+pub struct AssetDetail {
+    pub name: String,
+    pub uuid: String,
+    /// The asset's full path, e.g. `/0_WEBINAR_DEMO/rivet.glb`. `None` for a
+    /// folder-view asset: the folder grid never carried paths, and deriving
+    /// one from the open folder risks a format mismatch with the tenant API's
+    /// own paths.
+    pub path: Option<String>,
+    pub is_assembly: bool,
+    pub extension: Option<String>,
+    pub status: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<&AssetRow> for AssetDetail {
+    fn from(row: &AssetRow) -> Self {
+        AssetDetail {
+            name: row.name.clone(),
+            uuid: row.uuid.clone(),
+            path: None,
+            is_assembly: row.is_assembly,
+            extension: row.extension.clone(),
+            status: row.status.clone(),
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        }
+    }
+}
+
+impl From<&SearchRow> for AssetDetail {
+    fn from(row: &SearchRow) -> Self {
+        AssetDetail {
+            name: row.name.clone(),
+            uuid: row.uuid.clone(),
+            path: Some(row.path.clone()),
+            is_assembly: row.is_assembly,
+            extension: row.extension.clone(),
+            status: row.status.clone(),
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        }
+    }
+}
+
+impl AssetDetail {
+    /// The detail's fields as `(label, value)` pairs, in display order. Fields
+    /// the asset has no value for (a missing timestamp, a name without an
+    /// extension) are left out, so the popup and the clipboard text agree:
+    /// what you see is what you copy.
+    pub fn lines(&self) -> Vec<(&'static str, String)> {
+        let mut lines = vec![("Name", self.name.clone()), ("UUID", self.uuid.clone())];
+        if let Some(path) = &self.path {
+            lines.push(("Path", path.clone()));
+        }
+        lines.push((
+            "Assembly",
+            if self.is_assembly { "yes" } else { "no" }.to_string(),
+        ));
+        if let Some(extension) = &self.extension {
+            lines.push(("Type", extension.clone()));
+        }
+        lines.push(("Status", self.status.clone()));
+        if let Some(created_at) = &self.created_at {
+            lines.push(("Created", created_at.clone()));
+        }
+        if let Some(updated_at) = &self.updated_at {
+            lines.push(("Updated", updated_at.clone()));
+        }
+        lines
+    }
+
+    /// The clipboard text: every field, one per line (`y` copies this).
+    pub fn to_clipboard_text(&self) -> String {
+        self.lines()
+            .into_iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// A column of the asset grid that can be sorted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortColumn {
@@ -230,6 +317,10 @@ pub struct App {
     /// True while the error overlay is open. The overlay is modal: it takes
     /// every key except quit and retry, and the mouse is ignored.
     error_overlay: bool,
+    /// The asset the details popup (`d`) shows, `None` while it is closed.
+    /// The popup is modal over everything but the error overlay: it can be
+    /// opened from the folder grid or from the open search results window.
+    detail: Option<AssetDetail>,
     /// True until the first folder tree has arrived.
     loading: bool,
     /// True while an API request is in flight — from the moment a command is
@@ -275,6 +366,7 @@ impl App {
             status: "Connecting to Physna...".to_string(),
             error: None,
             error_overlay: false,
+            detail: None,
             loading: true,
             request_in_flight: true,
             request_label: "Connecting".to_string(),
@@ -417,6 +509,16 @@ impl App {
         self.error_overlay
     }
 
+    /// The asset the details popup shows, if it is open.
+    pub fn detail(&self) -> Option<&AssetDetail> {
+        self.detail.as_ref()
+    }
+
+    /// True while the details popup is open.
+    pub fn detail_open(&self) -> bool {
+        self.detail.is_some()
+    }
+
     /// True when the last failure was an asset listing — the asset pane uses
     /// this to say "load failed" instead of pretending to be empty.
     pub fn assets_load_failed(&self) -> bool {
@@ -535,6 +637,29 @@ impl App {
             return false;
         }
 
+        // The details popup is modal over everything but the error overlay:
+        // it takes every key except the ones that act on it (`y` copies the
+        // fields, Esc closes, q/Ctrl-c quit). Navigation underneath stays
+        // frozen until it is dismissed.
+        if self.detail.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.detail = None;
+                }
+                KeyCode::Char('y') => self.copy_detail(),
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.should_quit = true;
+                    return true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         // The search input box is modal over the folder view: every key types
         // into the query except the ones that act on it (Enter, Esc, Ctrl-c).
         if self.search_input {
@@ -571,6 +696,14 @@ impl App {
             KeyCode::Char('/') => {
                 self.search_input = true;
                 self.search_text.clear();
+                return false;
+            }
+            // `d` opens the details popup for the selected asset — from the
+            // folder grid or from the open search results window. It does
+            // nothing when there is no asset to show (the tree pane has no
+            // asset context).
+            KeyCode::Char('d') => {
+                self.open_detail();
                 return false;
             }
             _ => {}
@@ -612,6 +745,43 @@ impl App {
         }
         self.request_in_flight = true;
         self.error_overlay = false;
+    }
+
+    /// Open the details popup for the selected asset: the row under the cursor
+    /// in the open search results window, else the asset under the cursor in
+    /// the folder grid (only when that pane has focus — the tree pane has no
+    /// asset context). Returns whether a popup opened.
+    fn open_detail(&mut self) -> bool {
+        let detail = if self.search_results {
+            self.search_rows
+                .get(self.search_cursor)
+                .map(AssetDetail::from)
+        } else if self.focus == Focus::Assets {
+            self.assets.get(self.asset_cursor).map(AssetDetail::from)
+        } else {
+            None
+        };
+        match detail {
+            Some(detail) => {
+                self.detail = Some(detail);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Copy the open detail's fields to the system clipboard (`y`). The result
+    /// is reported in the status line; the popup stays open either way.
+    fn copy_detail(&mut self) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let text = detail.to_clipboard_text();
+        let name = detail.name.clone();
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+            Ok(()) => self.status = format!("Copied {name} to the clipboard"),
+            Err(error) => self.status = format!("Copy failed: {error}"),
+        }
     }
 
     /// Fold a key into the open search input box. Every printable character
@@ -672,8 +842,8 @@ impl App {
     }
 
     /// Fold a key into the open search results window: navigation, horizontal
-    /// scroll, `r` to run the query again, `e` to reopen the error overlay,
-    /// Esc to close the window, q/Ctrl-c to quit.
+    /// scroll, `r` to run the query again, `d` to open the details popup, `e`
+    /// to reopen the error overlay, Esc to close the window, q/Ctrl-c to quit.
     fn handle_search_results_key(
         &mut self,
         key: KeyEvent,
@@ -723,6 +893,11 @@ impl App {
             // failure even from inside the window.
             KeyCode::Char('e') if self.error.is_some() => {
                 self.error_overlay = true;
+            }
+            // `d` opens the details popup for the row under the cursor, on
+            // top of the window.
+            KeyCode::Char('d') => {
+                self.open_detail();
             }
             _ => {}
         }
@@ -956,9 +1131,9 @@ impl App {
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
-        // The error overlay and the search windows are modal: the mouse is
-        // ignored while any of them is open.
-        if self.error_overlay || self.search_input || self.search_results {
+        // The error overlay, the details popup and the search windows are
+        // modal: the mouse is ignored while any of them is open.
+        if self.error_overlay || self.detail.is_some() || self.search_input || self.search_results {
             return;
         }
         let (tree_area, assets_area) = pane_areas(area);
@@ -1961,5 +2136,156 @@ mod tests {
             &ui,
         );
         assert_eq!(app.cursor(), cursor);
+    }
+
+    #[test]
+    fn detail_carries_every_field_the_grids_show() {
+        // A folder row: every field the grid shows, and no path — the folder
+        // grid never carried one.
+        let row = AssetRow {
+            name: "rivet.glb".to_string(),
+            uuid: "0d9ff1e6-0000-0000-0000-000000000001".to_string(),
+            is_assembly: true,
+            extension: Some("glb".to_string()),
+            status: "finished".to_string(),
+            created_at: Some("2026-05-10T22:24:09.169Z".to_string()),
+            updated_at: None,
+        };
+        let detail = AssetDetail::from(&row);
+        assert_eq!(detail.name, "rivet.glb");
+        assert_eq!(detail.uuid, "0d9ff1e6-0000-0000-0000-000000000001");
+        assert_eq!(detail.path, None);
+        assert!(detail.is_assembly);
+        assert_eq!(detail.extension.as_deref(), Some("glb"));
+        assert_eq!(detail.status, "finished");
+        assert_eq!(
+            detail.created_at.as_deref(),
+            Some("2026-05-10T22:24:09.169Z")
+        );
+        assert_eq!(detail.updated_at, None);
+
+        // A search row: the tenant-wide path comes along.
+        let detail = AssetDetail::from(&search_row("rivet"));
+        assert_eq!(detail.path.as_deref(), Some("/fixtures/rivet.glb"));
+    }
+
+    #[test]
+    fn clipboard_text_is_one_field_per_line() {
+        // What the popup shows and what `y` copies are the same text: the
+        // fields that exist, one per line. The search row has no updated
+        // timestamp, so that line is left out.
+        let detail = AssetDetail::from(&search_row("rivet"));
+        assert_eq!(
+            detail.to_clipboard_text(),
+            concat!(
+                "Name: rivet\n",
+                "UUID: 00000000-0000-0000-0000-000000000001\n",
+                "Path: /fixtures/rivet.glb\n",
+                "Assembly: no\n",
+                "Type: glb\n",
+                "Status: finished\n",
+                "Created: 2026-01-01T00:00:00Z",
+            )
+        );
+    }
+
+    #[test]
+    fn d_opens_the_details_popup_and_it_is_modal() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![asset("a"), asset("b")];
+        app.asset_cursor = 1;
+
+        // `d` opens the popup for the asset under the cursor.
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        let detail = app.detail().expect("the popup is open");
+        assert_eq!(detail.name, "b");
+        assert_eq!(detail.path, None, "a folder row carries no path");
+
+        // The popup is modal: navigation and `/` do not leak through.
+        app.handle_key(key(KeyCode::Char('j')), &tx);
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        assert!(!app.search_input_open());
+        assert_eq!(app.asset_cursor(), 1, "the grid cursor stays put");
+
+        // Esc closes it; q quits from it, like every other modal.
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(app.detail().is_none());
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        assert!(app.handle_key(key(KeyCode::Char('q')), &tx));
+    }
+
+    #[test]
+    fn d_opens_the_details_popup_from_the_search_results() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        app.search_rows = vec![search_row("a"), search_row("b")];
+        app.search_loading = false;
+        app.search_cursor = 1;
+
+        // The popup shows the row under the search cursor, path and all.
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        let detail = app.detail().expect("the popup is open");
+        assert_eq!(detail.name, "b");
+        assert_eq!(detail.path.as_deref(), Some("/fixtures/b.glb"));
+
+        // The results window stays open behind the popup: Esc closes the
+        // popup, not the window.
+        assert!(app.search_results_open());
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(app.detail().is_none());
+        assert!(app.search_results_open());
+    }
+
+    #[test]
+    fn d_does_nothing_without_an_asset_to_show() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // The tree pane has no asset context, and no assets are loaded.
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        assert!(app.detail().is_none());
+    }
+
+    #[test]
+    fn y_copies_without_closing_the_popup() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![asset("a")];
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        // The clipboard may not exist in the test environment (a headless
+        // runner has none); either way the popup stays open and the status
+        // line reports the outcome.
+        app.handle_key(key(KeyCode::Char('y')), &tx);
+        assert!(app.detail().is_some());
+        assert!(
+            app.status().starts_with("Copied") || app.status().starts_with("Copy failed"),
+            "the status reports the copy: {}",
+            app.status()
+        );
+    }
+
+    #[test]
+    fn mouse_is_ignored_while_the_details_popup_is_open() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![asset("a"), asset("b")];
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area);
+        let ui = UiState::default();
+
+        // A click underneath does nothing while the popup is open.
+        let cursor = app.cursor();
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+        assert!(app.detail().is_some());
     }
 }
