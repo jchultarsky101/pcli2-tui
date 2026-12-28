@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='A terminal UI for browsing Physna folders and assets, built on the PCLI2 library'
+            Description='Terminal UI for browsing Physna folders and assets, built on the PCLI2 library'
             Manufacturer='Julian Chultarsky'
             InstallerVersion='450'
             Languages='1033'
