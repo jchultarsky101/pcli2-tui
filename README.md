@@ -44,7 +44,8 @@ Every API call goes through the
 [PCLI2](https://github.com/jchultarsky101/pcli2) library — there is no separate
 API client and no shell-outs. Authentication, environment/tenant selection, and
 the folder cache are the same ones the `pcli2` command-line tool uses, so once
-you are logged in with `pcli2`, the TUI just works.
+you are logged in with `pcli2`, the TUI just works — and the TUI can sign you in
+when you are not.
 
 ```text
  PCLI2 TUI  · [shared] · tenant: demo-1   4 assets
@@ -134,6 +135,19 @@ you are logged in with `pcli2`, the TUI just works.
   environment clears the selection and reopens the picker.
 - **Reuses the `pcli2` configuration and credential store** — no second login.
 
+### Sign in
+
+- **Sign in from the TUI**: when the credentials are missing or were refused — a
+  fresh machine, an expired login, or a rotated client secret — the sign-in modal
+  opens by itself and asks for the client ID and client secret. It performs the
+  same steps as `pcli2 auth login` (the same token exchange, the same credential
+  store) and reconnects once the auth server accepts, so a fresh setup never
+  dead-ends at the command line. The client secret is masked as you type and is
+  only stored once it has been accepted.
+- **Sign in from the error overlay**: `l` on any failure opens the modal, for the
+  mid-session case of a rotated secret the running connection cannot pick up on
+  its own.
+
 ### Interaction
 
 - An **activity spinner** that animates while an API request is in flight, from
@@ -172,7 +186,8 @@ you are logged in with `pcli2`, the TUI just works.
 
 - Rust **1.88** or newer (edition 2024).
 - A configured [PCLI2](https://github.com/jchultarsky101/pcli2): an environment
-  and credentials. Set these up with the `pcli2` CLI first (`pcli2 auth login`).
+  and credentials. The TUI signs you in when they are missing or refused —
+  `pcli2 auth login` works too.
 
 ### Installation
 
@@ -217,10 +232,12 @@ pcli2-tui
 ```
 
 The TUI opens on the active tenant's folder tree. Select a folder to list its
-assets. If no tenant is configured yet, the environment picker opens by itself —
-settle on an environment, then a tenant, and the TUI starts browsing. Press `E`
-at any time to view or switch the environment and tenant; the choice is saved to
-PCLI2's config file, so it persists for `pcli2` and the next TUI run too.
+assets. If the credentials are missing or were refused, the sign-in modal opens
+by itself — enter the client ID and client secret and the TUI connects. If no
+tenant is configured yet, the environment picker opens by itself — settle on an
+environment, then a tenant, and the TUI starts browsing. Press `E` at any time to
+view or switch the environment and tenant; the choice is saved to PCLI2's config
+file, so it persists for `pcli2` and the next TUI run too.
 
 ---
 
@@ -353,6 +370,19 @@ environment list:
 | --- | --- |
 | `Esc` / `e` | Dismiss |
 | `r` | Retry the failed request |
+| `l` | Open the sign-in modal |
+
+### Sign in
+
+The sign-in modal opens by itself when the credentials are missing or were
+refused, and from the error overlay (`l`). It is modal over everything:
+
+| Key | Action |
+| --- | --- |
+| any key | Type into the field |
+| `Enter` | Next field · sign in on the last |
+| `Esc` | Back a field · cancel from the first |
+| `Ctrl-c` | Quit |
 
 ### Mouse
 
@@ -441,6 +471,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [x] Upload / download from the TUI (`u` opens a file picker to upload a file
       into the folder shown in the grid; `o` downloads the selected asset to the
       download directory, never overwriting a file already there)
+- [x] Sign in from the TUI (the modal opens by itself when the credentials are
+      missing or were refused, and `l` on the error overlay opens it too; it
+      performs the same steps as `pcli2 auth login`)
 - [x] Installer and updater scripts — binaries installable from GitHub Releases
       (macOS Apple Silicon, Windows), like PCLI2
 

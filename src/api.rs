@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
 use pcli2::actions::utils::{asset_path_for, canonical_folder_path};
+use pcli2::auth::AuthClient;
 use pcli2::configuration::{Configuration, EnvironmentConfig};
 use pcli2::folder_cache::FolderCache;
 use pcli2::folder_hierarchy::FolderHierarchy;
@@ -77,6 +78,18 @@ pub enum ApiCommand {
     UploadAsset {
         file_path: std::path::PathBuf,
         folder_uuid: Uuid,
+    },
+    /// Sign in to `env` — the active environment when it is `None`: exchange
+    /// `client_id`/`client_secret` for an access token and store all three in
+    /// the credential store — the same steps `pcli2 auth login` performs, in
+    /// the same order. On success the worker reconnects with the fresh
+    /// credentials; on failure the sign-in modal stays open with the message.
+    /// `env` is the environment the modal names, which the picker may set to a
+    /// non-active one.
+    SignIn {
+        client_id: String,
+        client_secret: String,
+        env: Option<String>,
     },
 }
 
@@ -211,6 +224,21 @@ pub enum UiMsg {
         name: String,
         asset_path: String,
     },
+    /// The startup sequence could not build a client: the credentials are
+    /// missing or were refused. The sign-in modal is the remedy, so the UI
+    /// opens it by itself rather than raising an error to retry past.
+    /// `reason` is the raw failure and `env` the environment to sign in to.
+    SignInRequired { reason: String, env: String },
+    /// The environment picker's tenant listing found no stored credentials for
+    /// `env`. The UI opens the sign-in modal over the picker's lists.
+    TenantListNeedsSignIn { env: String },
+    /// The sign-in succeeded: the credentials and a fresh token are stored for
+    /// `env`, and the worker is reconnecting with them.
+    SignedIn { env: String },
+    /// The sign-in failed — the auth server refused the credentials, or the
+    /// credential store could not be written. The modal stays open with
+    /// `message`.
+    SignInFailed { message: String },
 }
 
 /// Everything the command loop needs after a successful startup.
@@ -233,10 +261,11 @@ enum LoopOutcome {
 /// The startup sequence (configuration, credentials, tenant, folder tree) is
 /// retryable: when it fails, the worker reports the failure and waits for a
 /// command before running it again. That lets a network blip, or signing in
-/// with `pcli2 auth login` in another shell, recover without restarting the
-/// TUI. The environment picker's commands (listing an environment's tenants,
-/// switching) are handled even while startup has not succeeded — they need no
-/// session — and a switch reconnects with the new selection.
+/// from the TUI when the credentials are missing or were refused, recover
+/// without restarting. The environment picker's commands (listing an
+/// environment's tenants, switching) and a sign-in are handled even while
+/// startup has not succeeded — they need no session — and a switch or a
+/// sign-in reconnects with the fresh selection.
 pub async fn api_worker(
     mut cmd_rx: UnboundedReceiver<ApiCommand>,
     result_tx: UnboundedSender<UiMsg>,
@@ -320,6 +349,25 @@ pub async fn api_worker(
                             }
                             // Startup is still needed: keep waiting.
                         }
+                        Some(ApiCommand::SignIn {
+                            client_id,
+                            client_secret,
+                            env,
+                        }) => {
+                            // The credentials are stored; reconnect with
+                            // them by running the startup again. A failure
+                            // keeps the modal open and the wait going.
+                            match perform_sign_in(&client_id, &client_secret, env.as_deref()).await
+                            {
+                                Ok(signed_in_env) => {
+                                    let _ = result_tx.send(UiMsg::SignedIn { env: signed_in_env });
+                                    break;
+                                }
+                                Err(message) => {
+                                    let _ = result_tx.send(UiMsg::SignInFailed { message });
+                                }
+                            }
+                        }
                         Some(_) => break,
                         None => return,
                     }
@@ -360,12 +408,15 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
     let mut client = match PhysnaApiClient::try_default() {
         Ok(client) => client,
         Err(e) => {
-            let _ = result_tx.send(UiMsg::Error {
-                operation: ErrorOperation::Connecting,
-                message: format!(
-                    "Could not connect to Physna: {e}. \
-                     Sign in first with `pcli2 auth login`."
-                ),
+            // The credentials are missing or were refused. The sign-in modal is
+            // the remedy, so the UI opens it by itself: this is not an error
+            // to retry past.
+            let env = config
+                .get_active_environment()
+                .unwrap_or_else(|| "default".to_string());
+            let _ = result_tx.send(UiMsg::SignInRequired {
+                reason: format!("Could not connect to Physna: {e}"),
+                env,
             });
             return Err(());
         }
@@ -695,13 +746,33 @@ async fn command_loop(
                     }
                 }
             }
+            ApiCommand::SignIn {
+                client_id,
+                client_secret,
+                env,
+            } => {
+                // A sign-in during a session rebuilds the client from the
+                // store: the credentials on disk may have been rotated, and
+                // the session's in-memory copy is then stale.
+                match perform_sign_in(&client_id, &client_secret, env.as_deref()).await {
+                    Ok(env) => {
+                        let _ = result_tx.send(UiMsg::SignedIn { env });
+                        return LoopOutcome::Reconnect;
+                    }
+                    Err(message) => {
+                        let _ = result_tx.send(UiMsg::SignInFailed { message });
+                    }
+                }
+            }
         }
     }
     LoopOutcome::Closed
 }
 
 /// List the tenants of `env` for the picker and report them, succeeding or
-/// failing on the channel. The active session is untouched.
+/// failing on the channel. The active session is untouched. An environment
+/// with no stored credentials is not a failure to show as a message: the
+/// sign-in modal is the remedy, so the channel is told to open it.
 async fn list_tenants_for_env(env: &str, result_tx: &UnboundedSender<UiMsg>) {
     match fetch_tenants_for_env(env).await {
         Ok(tenants) => {
@@ -710,13 +781,26 @@ async fn list_tenants_for_env(env: &str, result_tx: &UnboundedSender<UiMsg>) {
                 tenants,
             });
         }
-        Err(message) => {
+        Err(TenantListFailure::NeedsSignIn) => {
+            let _ = result_tx.send(UiMsg::TenantListNeedsSignIn {
+                env: env.to_string(),
+            });
+        }
+        Err(TenantListFailure::Failed(message)) => {
             let _ = result_tx.send(UiMsg::TenantsForEnvFailed {
                 env: env.to_string(),
                 message,
             });
         }
     }
+}
+
+/// Why a tenant listing failed.
+enum TenantListFailure {
+    /// The environment has no stored access token: signing in is the remedy.
+    NeedsSignIn,
+    /// Anything else, with a message fit to show the user.
+    Failed(String),
 }
 
 /// Build a client for `env` and list the tenants the user can use there.
@@ -727,22 +811,21 @@ async fn list_tenants_for_env(env: &str, result_tx: &UnboundedSender<UiMsg>) {
 /// client reads `env`'s URLs — and nothing is written to disk. Tenants the user
 /// is not enabled in are left out: the picker is a selection surface, and a
 /// tenant that cannot be switched to does not belong in it.
-async fn fetch_tenants_for_env(env: &str) -> Result<Vec<TenantRow>, String> {
-    let mut config =
-        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+async fn fetch_tenants_for_env(env: &str) -> Result<Vec<TenantRow>, TenantListFailure> {
+    let mut config = Configuration::load_default()
+        .map_err(|e| TenantListFailure::Failed(format!("Could not load configuration: {e}")))?;
     config
         .set_active_environment(env)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| TenantListFailure::Failed(format!("{e}")))?;
     let client = PhysnaApiClient::new_with_configuration_and_environment(&config, env.to_string());
 
     let mut keyring = Keyring::default();
-    let (access_token, client_id, client_secret) = keyring
-        .get_environment_credentials(env)
-        .map_err(|e| format!("Could not read the '{env}' credentials: {e}"))?;
+    let (access_token, client_id, client_secret) =
+        keyring.get_environment_credentials(env).map_err(|e| {
+            TenantListFailure::Failed(format!("Could not read the '{env}' credentials: {e}"))
+        })?;
     let Some(access_token) = access_token else {
-        return Err(format!(
-            "Not signed in to '{env}'. Sign in with `pcli2 auth login` first."
-        ));
+        return Err(TenantListFailure::NeedsSignIn);
     };
 
     let mut client = client.with_access_token(access_token);
@@ -750,10 +833,9 @@ async fn fetch_tenants_for_env(env: &str) -> Result<Vec<TenantRow>, String> {
         client = client.with_client_credentials(client_id, client_secret);
     }
 
-    let settings = client
-        .list_tenants()
-        .await
-        .map_err(|e| format!("Could not list the tenants of '{env}': {e}"))?;
+    let settings = client.list_tenants().await.map_err(|e| {
+        TenantListFailure::Failed(format!("Could not list the tenants of '{env}': {e}"))
+    })?;
     Ok(settings
         .into_iter()
         .filter(|setting| setting.user_enabled)
@@ -846,6 +928,55 @@ fn write_remove_environment(name: &str) -> Result<bool, String> {
         .save_to_default()
         .map_err(|e| format!("Could not save the configuration: {e}"))?;
     Ok(was_active)
+}
+
+/// Sign in to `env` — or the active environment when it is `None`: exchange
+/// the client credentials for an access token and store all three in the
+/// credential store. These are the same steps `pcli2 auth login` performs, in
+/// the same order — the credentials are only stored once the auth server has
+/// accepted them, so a mistyped secret never replaces a working one. Returns
+/// the environment signed in to.
+///
+/// The environment the picker is signing in to need not be the active one: the
+/// in-memory configuration is pointed at it (so the auth client reads its auth
+/// URL) without anything being written to disk.
+async fn perform_sign_in(
+    client_id: &str,
+    client_secret: &str,
+    env: Option<&str>,
+) -> Result<String, String> {
+    let mut config =
+        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+    if let Some(env) = env {
+        config
+            .set_active_environment(env)
+            .map_err(|e| format!("Could not select the environment to sign in to: {e}"))?;
+    }
+    let env = config
+        .get_active_environment()
+        .unwrap_or_else(|| "default".to_string());
+
+    let auth = AuthClient::new_with_configuration(
+        client_id.to_string(),
+        client_secret.to_string(),
+        &config,
+    );
+    let token = auth
+        .get_access_token()
+        .await
+        .map_err(|e| format!("Could not sign in: {e}"))?;
+
+    let mut keyring = Keyring::default();
+    keyring
+        .put(&env, "client-id".to_string(), client_id.to_string())
+        .map_err(|e| format!("Could not store the client id: {e}"))?;
+    keyring
+        .put(&env, "client-secret".to_string(), client_secret.to_string())
+        .map_err(|e| format!("Could not store the client secret: {e}"))?;
+    keyring
+        .put(&env, "access-token".to_string(), token)
+        .map_err(|e| format!("Could not store the access token: {e}"))?;
+    Ok(env)
 }
 
 #[cfg(test)]

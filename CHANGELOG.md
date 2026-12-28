@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- Sign in from the TUI. When the credentials are missing or were refused — a
+  fresh machine, an expired login, or a rotated client secret — a sign-in modal
+  opens by itself and asks for the client ID and client secret. It performs the
+  same steps `pcli2 auth login` does (the same token exchange, the same
+  credential store, in the same order), so the credentials are only stored once
+  the auth server has accepted them and a mistyped secret never replaces a
+  working one; on success the TUI reconnects with the fresh credentials. The
+  client secret is masked as you type and never reaches the screen in the clear.
+  A fresh setup no longer dead-ends at the command line.
+- `l` on the error overlay opens the sign-in modal, for the mid-session case of
+  a rotated secret the running connection cannot pick up on its own. The failure
+  stays in state, so `r` still retries it once the modal is dismissed.
+- The environment picker signs in on the spot: settling on an environment with no
+  stored credentials opens the sign-in modal over the picker's lists (targeting
+  that environment) instead of showing a message to retry past.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

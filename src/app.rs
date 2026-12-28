@@ -255,6 +255,89 @@ fn url_or_default(typed: &str, default: String) -> String {
     }
 }
 
+/// The field the sign-in modal is typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInStep {
+    ClientId,
+    ClientSecret,
+}
+
+/// The sign-in modal's state: the field being typed and what has been typed
+/// so far. It is modal over everything — it is the remedy for a connection
+/// that cannot authenticate — and it opens by itself when the worker finds no
+/// usable credentials, or from the error overlay (`l`) otherwise.
+#[derive(Debug, Clone)]
+pub struct SignIn {
+    pub step: SignInStep,
+    pub client_id: String,
+    pub client_secret: String,
+    /// The environment to sign in to, for the box's title.
+    pub env: Option<String>,
+    /// Why the modal opened — the failure that needs a sign-in. `None` when
+    /// the modal was opened from the error overlay, whose message the user
+    /// has just read.
+    pub reason: Option<String>,
+    /// A sign-in attempt that failed, shown in place of the explanation.
+    pub error: Option<String>,
+    /// True while the sign-in request is in flight: every key except Ctrl-c
+    /// is ignored until the answer arrives.
+    pub submitting: bool,
+}
+
+impl SignIn {
+    /// A modal with both fields empty.
+    fn new(env: Option<String>, reason: Option<String>) -> Self {
+        Self {
+            step: SignInStep::ClientId,
+            client_id: String::new(),
+            client_secret: String::new(),
+            env,
+            reason,
+            error: None,
+            submitting: false,
+        }
+    }
+
+    /// The field being typed at the current step.
+    fn current_field(&mut self) -> &mut String {
+        match self.step {
+            SignInStep::ClientId => &mut self.client_id,
+            SignInStep::ClientSecret => &mut self.client_secret,
+        }
+    }
+
+    /// The field being typed at the current step, for the renderer.
+    pub fn current_text(&self) -> &str {
+        match self.step {
+            SignInStep::ClientId => &self.client_id,
+            SignInStep::ClientSecret => &self.client_secret,
+        }
+    }
+
+    /// The label of the field being typed, for the box's title.
+    pub fn step_label(&self) -> &'static str {
+        match self.step {
+            SignInStep::ClientId => "client id",
+            SignInStep::ClientSecret => "client secret",
+        }
+    }
+
+    /// The step's one-based number and the field count, for the box's title.
+    pub fn step_number(&self) -> (usize, usize) {
+        let index = match self.step {
+            SignInStep::ClientId => 0,
+            SignInStep::ClientSecret => 1,
+        };
+        (index + 1, 2)
+    }
+
+    /// The secret never reaches the screen: the renderer shows one `•` per
+    /// character instead.
+    pub fn masked_text(&self) -> String {
+        "•".repeat(self.client_secret.chars().count())
+    }
+}
+
 /// Every field of one asset, for the details popup (`d`) and the clipboard
 /// (`y`). Built from whichever grid the asset came from: a folder row carries
 /// no path (the folder it lives in is already on screen), a search row
@@ -679,6 +762,10 @@ pub struct App {
     /// True while the error overlay is open. The overlay is modal: it takes
     /// every key except quit and retry, and the mouse is ignored.
     error_overlay: bool,
+    /// The open sign-in modal, `None` while it is closed. It is modal over
+    /// everything: it opens by itself when the worker finds no usable
+    /// credentials, and from the error overlay (`l`) otherwise.
+    sign_in: Option<SignIn>,
     /// The asset the details popup (`d`) shows, `None` while it is closed.
     /// The popup is modal over everything but the error overlay: it can be
     /// opened from the folder grid or from the open search results window.
@@ -754,6 +841,7 @@ impl App {
             status: "Connecting to Physna...".to_string(),
             error: None,
             error_overlay: false,
+            sign_in: None,
             detail: None,
             loading: true,
             request_in_flight: true,
@@ -1024,6 +1112,16 @@ impl App {
         self.error_overlay
     }
 
+    /// The open sign-in modal, if any.
+    pub fn sign_in(&self) -> Option<&SignIn> {
+        self.sign_in.as_ref()
+    }
+
+    /// True while the sign-in modal is open.
+    pub fn sign_in_open(&self) -> bool {
+        self.sign_in.is_some()
+    }
+
     /// The asset the details popup shows, if it is open.
     pub fn detail(&self) -> Option<&AssetDetail> {
         self.detail.as_ref()
@@ -1131,6 +1229,13 @@ impl App {
     /// Fold a key event into state, sending any resulting API commands. Returns
     /// `true` when the app should quit.
     pub fn handle_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        // The sign-in modal is modal over everything: it is the remedy for a
+        // connection that cannot authenticate, and it opens by itself when
+        // the worker finds no usable credentials.
+        if self.sign_in.is_some() {
+            return self.handle_sign_in_key(key, cmd_tx);
+        }
+
         // The error overlay is modal: it takes every key except quit and
         // retry. Navigation underneath stays frozen until it is dismissed.
         if self.error_overlay {
@@ -1147,6 +1252,13 @@ impl App {
                     return true;
                 }
                 KeyCode::Char('r') => self.retry(cmd_tx),
+                // `l` opens the sign-in modal: the credentials this
+                // connection needs. The failure stays in state, so `r` still
+                // retries it once the modal is dismissed.
+                KeyCode::Char('l') => {
+                    self.error_overlay = false;
+                    self.sign_in = Some(SignIn::new(self.env.clone(), None));
+                }
                 _ => {}
             }
             return false;
@@ -2214,6 +2326,87 @@ impl App {
         let _ = cmd_tx.send(ApiCommand::RemoveEnvironment(name));
     }
 
+    /// Fold a key into the open sign-in modal. Ctrl-c quits from it; while a
+    /// sign-in is in flight every other key is ignored (the answer arrives as
+    /// [`UiMsg::SignedIn`] or [`UiMsg::SignInFailed`]). Otherwise every
+    /// printable character types into the field being typed, Backspace
+    /// deletes, Enter validates and advances (signing in on the last field),
+    /// and Esc steps back (closing the modal from the first field).
+    fn handle_sign_in_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return true;
+        }
+        let Some(mut modal) = self.sign_in.take() else {
+            return false;
+        };
+        if modal.submitting {
+            self.sign_in = Some(modal);
+            return false;
+        }
+        // Every keypress starts fresh: a failed attempt's message would sit
+        // beside text the user has already changed.
+        modal.error = None;
+        match key.code {
+            KeyCode::Esc => match modal.step {
+                SignInStep::ClientId => {
+                    // Cancelled: the modal closes. What opened it stays as
+                    // it was — the picker behind it, or the view with its
+                    // failure still in state.
+                }
+                SignInStep::ClientSecret => {
+                    modal.step = SignInStep::ClientId;
+                    self.sign_in = Some(modal);
+                }
+            },
+            KeyCode::Enter => {
+                if modal.current_field().trim().is_empty() {
+                    modal.error = Some(match modal.step {
+                        SignInStep::ClientId => "The client id cannot be empty.".to_string(),
+                        SignInStep::ClientSecret => {
+                            "The client secret cannot be empty.".to_string()
+                        }
+                    });
+                    self.sign_in = Some(modal);
+                } else {
+                    match modal.step {
+                        SignInStep::ClientId => {
+                            modal.step = SignInStep::ClientSecret;
+                            self.sign_in = Some(modal);
+                        }
+                        SignInStep::ClientSecret => {
+                            // The fields leave with the command; clone them
+                            // before the modal moves into the state.
+                            let command = ApiCommand::SignIn {
+                                client_id: modal.client_id.clone(),
+                                client_secret: modal.client_secret.clone(),
+                                env: modal.env.clone(),
+                            };
+                            modal.submitting = true;
+                            self.sign_in = Some(modal);
+                            self.status = "Signing in...".to_string();
+                            self.request_in_flight = true;
+                            self.request_label = "Signing in".to_string();
+                            let _ = cmd_tx.send(command);
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                modal.current_field().pop();
+                self.sign_in = Some(modal);
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                modal.current_field().push(ch);
+                self.sign_in = Some(modal);
+            }
+            _ => {
+                self.sign_in = Some(modal);
+            }
+        }
+        false
+    }
+
     /// Fold a key into the open help pane: `?` or Esc closes it, q/Ctrl-c
     /// quit. The pane is compact enough to show every key at once, so it does
     /// not scroll — nothing underneath moves while it is open.
@@ -2767,6 +2960,53 @@ impl App {
                     self.status = format!("Uploaded {name} to {asset_path}");
                     // Refresh this folder's listing so the new asset appears.
                     return Some(ApiCommand::ListAssets(folder));
+                }
+            }
+            UiMsg::SignInRequired { reason, env } => {
+                // The worker could not build a client: the credentials are
+                // missing or were refused. The sign-in modal is the remedy, so
+                // it opens by itself rather than raising an error to retry
+                // past. Nothing is in flight — the worker waits for the user.
+                self.loading = false;
+                self.assets_loading = false;
+                self.search_loading = false;
+                self.request_in_flight = false;
+                self.sign_in = Some(SignIn::new(Some(env), Some(reason)));
+                self.status = "Sign in to connect.".to_string();
+            }
+            UiMsg::TenantListNeedsSignIn { env } => {
+                // The picker's tenant listing found no stored credentials for
+                // `env`. The picker stops its spinner and says why (so a
+                // cancelled modal leaves it readable); the sign-in modal opens
+                // over the lists as the remedy.
+                if self.picker_open
+                    && self.picker_stage == PickerStage::Tenants
+                    && self.picker_env.as_deref() == Some(env.as_str())
+                {
+                    self.picker_tenants_loading = false;
+                    self.picker_error = Some(format!("Not signed in to '{env}'."));
+                }
+                self.sign_in = Some(SignIn::new(Some(env), None));
+            }
+            UiMsg::SignedIn { env } => {
+                // The credentials are stored and the worker is reconnecting
+                // with them. The modal closes; the header's spinner carries the
+                // wait. A picker that opened the modal is closed too: the
+                // reconnect rebuilds the session, and its stale tenant listing
+                // would otherwise sit on screen.
+                self.sign_in = None;
+                self.picker_open = false;
+                self.request_in_flight = true;
+                self.request_label = "Connecting".to_string();
+                self.status = format!("Signed in to {env} — connecting...");
+            }
+            UiMsg::SignInFailed { message } => {
+                // The modal stays open with the message in place of the
+                // explanation; the next keypress clears it again.
+                self.request_in_flight = false;
+                if let Some(modal) = self.sign_in.as_mut() {
+                    modal.submitting = false;
+                    modal.error = Some(message);
                 }
             }
         }
@@ -4732,6 +4972,223 @@ mod tests {
             assert!(app.picker_tenants().is_empty());
             assert!(!app.picker_tenants_loading());
         });
+    }
+
+    // ----- signing in -----
+
+    #[test]
+    fn sign_in_required_opens_the_modal_by_itself() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "Could not connect to Physna: no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+
+        // The modal opens with the environment and the reason it needs a
+        // sign-in, at the first field.
+        let modal = app.sign_in().expect("the modal is open");
+        assert_eq!(modal.env.as_deref(), Some("shared"));
+        assert_eq!(
+            modal.reason.as_deref(),
+            Some("Could not connect to Physna: no credentials")
+        );
+        assert_eq!(modal.step, SignInStep::ClientId);
+        // Nothing is in flight: the worker waits for the user.
+        assert!(!app.request_in_flight());
+    }
+
+    #[test]
+    fn tenant_list_needs_sign_in_opens_the_modal_over_the_picker() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx); // `beta`'s tenants load
+            app.handle_msg(UiMsg::TenantListNeedsSignIn {
+                env: "beta".to_string(),
+            });
+
+            // The picker stops its spinner and says why; the modal opens over
+            // it, targeting the environment it was listing.
+            assert!(!app.picker_tenants_loading());
+            assert!(app.picker_error().is_some());
+            assert!(app.picker_open());
+            let modal = app.sign_in().expect("the modal is open");
+            assert_eq!(modal.env.as_deref(), Some("beta"));
+        });
+    }
+
+    #[test]
+    fn signed_in_closes_the_modal_and_the_picker_and_reconnects() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+            app.handle_msg(UiMsg::TenantListNeedsSignIn {
+                env: "beta".to_string(),
+            });
+            app.handle_msg(UiMsg::SignedIn {
+                env: "beta".to_string(),
+            });
+
+            // The modal and the picker close; the header carries the wait.
+            assert!(app.sign_in().is_none());
+            assert!(!app.picker_open());
+            assert!(app.request_in_flight());
+        });
+    }
+
+    #[test]
+    fn sign_in_failed_keeps_the_modal_open_with_the_message() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Type both fields and submit, then the sign-in fails.
+        for ch in "id".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        for ch in "secret".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        app.handle_msg(UiMsg::SignInFailed {
+            message: "Could not sign in: invalid_client".to_string(),
+        });
+
+        // The modal stays open with the message in place of the explanation.
+        let modal = app.sign_in().expect("the modal stays open");
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("Could not sign in: invalid_client")
+        );
+        assert!(!modal.submitting);
+        assert!(!app.request_in_flight());
+    }
+
+    #[test]
+    fn the_sign_in_modal_walks_its_fields_and_submits() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Type the client id; Enter advances to the secret.
+        for ch in "myid".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        assert_eq!(app.sign_in().unwrap().client_id, "myid");
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert_eq!(app.sign_in().unwrap().step, SignInStep::ClientSecret);
+
+        // Type the secret; Enter submits the command.
+        for ch in "s3cret".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        match rx.try_recv() {
+            Ok(ApiCommand::SignIn {
+                client_id,
+                client_secret,
+                env,
+            }) => {
+                assert_eq!(client_id, "myid");
+                assert_eq!(client_secret, "s3cret");
+                assert_eq!(env.as_deref(), Some("shared"));
+            }
+            other => panic!("expected SignIn, got {other:?}"),
+        }
+
+        // While submitting every other key is ignored, and the fields keep
+        // what was typed.
+        assert!(app.sign_in().unwrap().submitting);
+        app.handle_key(key(KeyCode::Char('x')), &tx);
+        app.handle_key(key(KeyCode::Backspace), &tx);
+        assert!(app.sign_in().unwrap().submitting);
+        assert_eq!(app.sign_in().unwrap().client_secret, "s3cret");
+    }
+
+    #[test]
+    fn esc_steps_back_and_cancels_the_sign_in_modal() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Esc from the client id cancels (closes) the modal.
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(app.sign_in().is_none());
+
+        // With a client id typed, Enter advances; Esc steps back to it, and
+        // the typed text is kept.
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        app.handle_key(key(KeyCode::Char('i')), &tx);
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        app.handle_key(key(KeyCode::Enter), &tx);
+        assert_eq!(app.sign_in().unwrap().step, SignInStep::ClientSecret);
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert_eq!(app.sign_in().unwrap().step, SignInStep::ClientId);
+        assert_eq!(app.sign_in().unwrap().client_id, "id");
+    }
+
+    #[test]
+    fn an_empty_sign_in_field_is_refused() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Enter on the empty client id refuses and stays on the field.
+        app.handle_key(key(KeyCode::Enter), &tx);
+        let modal = app.sign_in().unwrap();
+        assert_eq!(modal.step, SignInStep::ClientId);
+        assert!(modal.error.is_some());
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_the_sign_in_modal() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.handle_key(quit, &tx));
+    }
+
+    #[test]
+    fn the_error_overlay_l_opens_the_sign_in_modal() {
+        let mut app = loaded_app();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "connection reset".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // `l` on the error overlay closes it and opens the sign-in modal.
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+        assert!(!app.error_overlay_open());
+        assert!(app.sign_in().is_some());
+        // The failure stays in state, so `r` can still retry it.
+        assert!(app.error().is_some());
     }
 
     // ----- managing environments (add / remove) -----

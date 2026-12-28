@@ -23,7 +23,9 @@ use ratatui::{
 };
 
 use crate::api::ErrorOperation;
-use crate::app::{AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SortColumn};
+use crate::app::{
+    AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SignInStep, SortColumn,
+};
 use crate::theme::{THEMES, Theme};
 
 /// Widths of the asset grid's fixed columns, and the narrowest the Name column
@@ -111,13 +113,17 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
 
     // The popups are drawn last, on top of everything: they are modal, and
     // only one is open at a time (handle_key's priority decides which). The
-    // error overlay wins over the rest (a failed search opens it on top of
-    // the results window); the file picker floats over the folder view that
-    // opened it; the environment picker and the theme picker float over
-    // whatever asked for them; the help pane floats over whatever asked for it;
-    // the details popup and the threshold box float over the view that opened
-    // them — the folder grid or the search window.
-    if app.error_overlay_open() {
+    // sign-in modal wins over the rest — it is the remedy for a connection
+    // that cannot authenticate, and it can open over any of them; the error
+    // overlay next (a failed search opens it on top of the results window);
+    // the file picker floats over the folder view that opened it; the
+    // environment picker and the theme picker float over whatever asked for
+    // them; the help pane floats over whatever asked for it; the details popup
+    // and the threshold box float over the view that opened them — the folder
+    // grid or the search window.
+    if app.sign_in_open() {
+        render_sign_in(frame, app, frame.area());
+    } else if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
     } else if app.file_picker_open() {
         render_file_picker(frame, app, frame.area());
@@ -279,6 +285,8 @@ fn render_error_overlay(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(" dismiss · "),
         Span::styled("r", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" retry · "),
+        Span::styled("l", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" sign in · "),
         Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" quit"),
     ]));
@@ -563,8 +571,9 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         ),
         ("Add wizard", "type · Enter next/add · Esc back"),
         ("Delete confirm", "y delete · Esc cancel"),
+        ("Sign in", "type · Enter next/sign in · Esc back/cancel"),
         ("Details popup", "y copy · Esc close"),
-        ("Error overlay", "Esc/e dismiss · r retry"),
+        ("Error overlay", "Esc/e dismiss · r retry · l sign in"),
         ("Mouse", "click focus + select · wheel scroll"),
     ];
 
@@ -1144,6 +1153,122 @@ fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect, theme: &
             .block(block)
             .wrap(Wrap { trim: false }),
         input,
+    );
+}
+
+/// The sign-in modal: the remedy for a connection that cannot authenticate.
+/// It opens by itself when the worker finds no usable credentials (or from
+/// the error overlay's `l`), and it is modal over everything. The client
+/// secret never reaches the screen — the renderer shows one `•` per
+/// character. Enter advances (signing in on the last field), Esc steps back
+/// (cancelling from the first), Ctrl-c quits.
+fn render_sign_in(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(modal) = app.sign_in() else {
+        return;
+    };
+    let theme = app.theme();
+
+    let (step, total) = modal.step_number();
+    // The box names the environment it signs in to, when it knows one.
+    let target = match &modal.env {
+        Some(env) => format!("Sign in to {env}"),
+        None => "Sign in".to_string(),
+    };
+    let title = format!(" {target} · {} ({step}/{total}) ", modal.step_label());
+    // On the last field Enter signs in; on the first it advances. Esc steps
+    // back on the last field and cancels from the first.
+    let (enter_action, esc_action) = match modal.step {
+        SignInStep::ClientId => ("next", "cancel"),
+        SignInStep::ClientSecret => ("sign in", "back"),
+    };
+    let hints_text = format!("enter {enter_action} · esc {esc_action}");
+
+    // The message is the failed attempt when there is one, else the reason
+    // the modal opened. It wraps inside the box rather than widening it.
+    let message = modal
+        .error
+        .clone()
+        .or_else(|| modal.reason.clone())
+        .unwrap_or_default();
+
+    // The panel sizes itself to the content so nothing is truncated: the
+    // longest of the title, the widest field (the secret's mask is as wide as
+    // the secret, so the box does not resize between the two steps), and the
+    // hints sets the width (one column of padding on each side, as in the
+    // other popups), capped at the terminal.
+    let masked = modal.masked_text();
+    let widest_field = [modal.client_id.chars().count(), masked.chars().count()]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let content_width = [
+        title.chars().count(),
+        2 + widest_field + 1,
+        hints_text.chars().count(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let width = (content_width + 4).min(area.width.saturating_sub(2) as usize) as u16;
+    // The input line, the message (however many lines it wraps to), the hints,
+    // and two borders.
+    let message_lines = wrapped_line_count(&message, width.saturating_sub(4) as usize);
+    let height = (message_lines + 4).min(area.height.saturating_sub(2) as usize) as u16;
+
+    let box_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // The text budget: borders, padding, and the cursor block. A field longer
+    // than that shows its tail, so the cursor never leaves the box. The secret
+    // is shown masked, never in the clear.
+    let budget = (width as usize).saturating_sub(4).saturating_sub(1);
+    let current = match modal.step {
+        SignInStep::ClientId => modal.current_text(),
+        SignInStep::ClientSecret => masked.as_str(),
+    };
+    let shown: String = current
+        .chars()
+        .rev()
+        .take(budget)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(theme.muted)),
+            Span::raw(shown),
+            Span::styled("▌", Style::default().fg(theme.accent)),
+        ]),
+        Line::from(message),
+        Line::from(vec![
+            Span::styled("enter", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" {enter_action} · ")),
+            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" {esc_action}")),
+        ]),
+    ];
+
+    // Clear the box's area first so whatever is behind it does not show
+    // through — the box is an opaque popup, like the other popups.
+    frame.render_widget(Clear, box_area);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        box_area,
     );
 }
 
@@ -1888,7 +2013,16 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
-    let hints: &[(&str, &str)] = if app.file_picker_open() {
+    let hints: &[(&str, &str)] = if app.sign_in_open() {
+        // The sign-in modal types the client credentials, so it quits on
+        // Ctrl-c rather than `q` (as the search box does); Enter advances,
+        // signing in on the last field, and Esc steps back, cancelling from
+        // the first.
+        match app.sign_in().map(|modal| modal.step) {
+            Some(SignInStep::ClientSecret) => &[("Enter", "sign in"), ("Esc", "back")],
+            _ => &[("Enter", "next"), ("Esc", "cancel")],
+        }
+    } else if app.file_picker_open() {
         // The file picker browses the local filesystem for an upload.
         &[
             ("j/k", "move"),
@@ -2791,5 +2925,60 @@ mod tests {
             let screen = screen_sized(&app, 100, 24);
             assert!(screen.contains("Could not read"));
         });
+    }
+
+    #[test]
+    fn the_sign_in_modal_names_the_environment_and_masks_the_secret() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::SignInRequired {
+            reason: "no credentials".to_string(),
+            env: "shared".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Type the client id (shown in the clear) and advance to the secret.
+        for ch in "myid".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        let screen = screen_sized(&app, 90, 24);
+        assert!(screen.contains("Sign in to shared"));
+        assert!(screen.contains("client id"));
+        assert!(screen.contains("myid"));
+        assert!(screen.contains("no credentials"));
+
+        // Advance to the secret and type it: the mask replaces the text.
+        app.handle_key(key(KeyCode::Enter), &tx);
+        for ch in "s3cret".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        let screen = screen_sized(&app, 90, 24);
+        assert!(screen.contains("client secret"));
+        assert!(screen.contains('•'));
+        // The secret never reaches the screen in the clear.
+        assert!(!screen.contains("s3cret"));
+        // The hints name the keys for this step.
+        assert!(screen.contains("sign in"));
+        assert!(screen.contains("esc back"));
+        // The footer carries the modal's keys, not the panes'.
+        let footer = screen.lines().last().unwrap_or_default();
+        assert!(footer.contains("sign in"));
+        assert!(footer.contains("back"));
+    }
+
+    #[test]
+    fn the_sign_in_modal_floats_over_the_error_overlay() {
+        let mut app = App::new();
+        app.handle_msg(UiMsg::Error {
+            operation: ErrorOperation::ListingAssets,
+            message: "connection reset".to_string(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // `l` opens the sign-in modal over the error overlay.
+        app.handle_key(key(KeyCode::Char('l')), &tx);
+
+        let screen = screen_sized(&app, 90, 24);
+        // The modal is on top; the overlay's hints are gone.
+        assert!(screen.contains("Sign in"));
+        assert!(!screen.contains("dismiss"));
     }
 }
