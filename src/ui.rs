@@ -101,12 +101,23 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     render_assets(frame, app, assets_area, state);
     render_footer(frame, app, areas[3]);
 
-    // The overlays are drawn last, on top of everything: they are modal. The
+    // The search surfaces are views, not popups: the results window (or the
+    // input box, while one is open) stays on screen while a popup floats over
+    // it, so `d` in the window opens the popup on top of the results instead
+    // of dismissing them. The two search surfaces are exclusive with each
+    // other — only one is open at a time.
+    if app.search_results_open() {
+        render_search_results(frame, app, frame.area(), state);
+    } else if app.search_input_open() {
+        render_search_input(frame, app, frame.area());
+    }
+
+    // The popups are drawn last, on top of everything: they are modal, and
+    // only one is open at a time (handle_key's priority decides which). The
     // error overlay wins over the rest (a failed search opens it on top of
     // the results window); the help pane floats over whatever asked for it;
-    // the details popup can be opened from either the folder view or the
-    // results window, so it floats over both; the two search windows are
-    // exclusive.
+    // the details popup and the threshold box float over the view that opened
+    // them — the folder grid or the search window.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
     } else if app.help_open() {
@@ -115,10 +126,6 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
         render_detail_popup(frame, app, frame.area());
     } else if app.geo_input_open() {
         render_geo_input(frame, app, frame.area());
-    } else if app.search_results_open() {
-        render_search_results(frame, app, frame.area(), state);
-    } else if app.search_input_open() {
-        render_search_input(frame, app, frame.area());
     }
 }
 
@@ -1881,6 +1888,23 @@ mod tests {
         }
         let screen = screen_sized(&app, 160, 24);
         assert!(screen.contains("Similarity ▲"));
+    }
+
+    #[test]
+    fn the_details_popup_floats_over_the_search_window() {
+        // The popup floats over the window — the window stays on screen
+        // underneath, so the search results do not look dismissed when the
+        // popup opens (the folder grid behind a popup behaves the same way).
+        let mut app = app_with_search_window();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+
+        let screen = screen_sized(&app, 160, 24);
+        // The popup is drawn...
+        assert!(screen.contains("Asset details"));
+        // ...and the search window stays on screen underneath it — its title
+        // sits above the popup, not covered by it.
+        assert!(screen.contains("Search \"rivet\""));
     }
 
     #[test]

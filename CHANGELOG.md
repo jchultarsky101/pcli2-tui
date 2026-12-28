@@ -120,3 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a scrolled list resolved to the wrong row (often the top of the list). The
   widgets' scroll state is now kept across frames and added to the click's row
   before clamping.
+- The details popup and the other modals no longer dismiss the search results
+  window underneath them. The overlays were drawn in one exclusive chain, so
+  opening `d` (or `m`, or `?`) over the open window skipped the window entirely
+  and it looked dismissed. The search window (and the input box) are now views
+  drawn under the popups, which float over them — the same way the folder grid
+  stays on screen behind a popup — so `d`/`y` read the row under the cursor in
+  the window that is actually open.

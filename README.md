@@ -64,9 +64,11 @@ logged in with `pcli2`, the TUI just works.
   is a superset of the folder's asset list, with the folder path each match
   lives in (grown to display the full path). `r` runs the query again, `esc`
   closes the window.
-- Details popup: `d` shows the selected asset's every field — one per line,
-  with the full path never truncated — and `y` copies the same text to the
-  system clipboard.
+- Details popup: `d` shows the asset under the cursor's every field — one per
+  line, with the full path never truncated — and `y` copies the same text to the
+  system clipboard. It floats over the open search results window (which stays
+  on screen underneath) or the folder grid, so `d`/`y` always read the row in
+  the view that is actually open.
 - Geometric part-to-part search: `m` asks for a similarity threshold (pre-filled
   with 80), and the tenant's parts that match the selected asset at least that
   closely open in the results window with a Similarity column.
