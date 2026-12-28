@@ -2056,8 +2056,11 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "crossterm",
+ "dirs",
  "pcli2",
  "ratatui",
+ "serde",
+ "serde_norway",
  "tokio",
  "uuid",
 ]

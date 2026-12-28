@@ -127,6 +127,21 @@ you are logged in with `pcli2`, the TUI just works.
 - **Vim-style keybindings** (with arrow-key aliases), designed not to collide
   with terminal multiplexers such as Zellij.
 
+### Theming
+
+- **Theme picker**: `t` opens a modal that lists the built-in colour themes —
+  `default`, `nord`, `gruvbox`, and `tokyo-night`. The theme under the cursor is
+  previewed live: the whole screen, the picker included, wears it as the cursor
+  moves. Enter keeps the previewed theme and remembers it for the next run; Esc
+  puts the theme back; `q` quits.
+- **Colour is reserved for meaning**: a theme is a set of named *roles* — the
+  focused pane, the folder you are in, an asset's processing status — so every
+  theme keeps the same roles and only the hues change. A status can never wear
+  the wrong colour, whatever palette is on.
+- **The TUI's own setting**: the chosen theme is kept in a config file beside
+  PCLI2's, under its own name, so the two never interfere. A missing or
+  unrecognised theme falls back to the default, so the UI always has a palette.
+
 ---
 
 ## Getting started
@@ -200,6 +215,7 @@ Vim-style bindings have arrow-key aliases.
 | `r` | Refresh the folder tree · retry the last failed request |
 | `e` | Reopen the error overlay for the last failure |
 | `E` | Open the environment picker |
+| `t` | Open the theme picker |
 | `/` | Open the search input box (search the whole tenant) |
 | `d` | Open the details popup for the selected asset |
 | `m` | Open the similarity threshold box (geometric search) |
@@ -266,6 +282,15 @@ The search box (`/`) and the threshold box (`m`) share these:
 | `Esc` | Back a stage · close |
 | `q` | Quit |
 
+### Theme picker
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up (previews the theme live) |
+| `Enter` | Keep the theme and remember it |
+| `Esc` | Put the theme back |
+| `q` | Quit |
+
 ### Add wizard / delete confirmation
 
 The add wizard (`a`) and the delete confirmation (`d`) open from the picker's
@@ -303,10 +328,11 @@ environment list:
 
 ## Configuration
 
-`pcli2-tui` reads and writes the same configuration as the `pcli2` CLI — there
-is no separate settings file.
+`pcli2-tui` reuses the `pcli2` CLI's configuration for the environment and
+tenant, and keeps its own settings — the chosen theme — in a separate file, so
+the two never interfere.
 
-- **Config file:** `config.yml` in the PCLI2 configuration directory —
+- **PCLI2 config file:** `config.yml` in the PCLI2 configuration directory —
   `~/Library/Application Support/pcli2/` on macOS, `~/.config/pcli2/` on Linux,
   `%APPDATA%\pcli2\` on Windows. Set `PCLI2_CONFIG_DIR` to point somewhere else.
 - **Credentials:** managed by PCLI2's keyring, alongside the config file.
@@ -315,6 +341,11 @@ is no separate settings file.
   atomically. The next `pcli2` run — and the next TUI launch — lands on the same
   selection. The picker's `a` and `d` add and remove environments through the same
   atomic save; removing the active environment clears the selection.
+- **The TUI's own config file:** `config.yml` in a `pcli2-tui` directory beside
+  PCLI2's — `~/Library/Application Support/pcli2-tui/` on macOS,
+  `~/.config/pcli2-tui/` on Linux, `%APPDATA%\pcli2-tui\` on Windows. Set
+  `PCLI2_TUI_CONFIG_DIR` to point somewhere else. It holds the theme the `t`
+  picker remembers; a missing or unrecognised theme falls back to the default.
 
 ---
 
@@ -362,7 +393,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [x] Geometric part-to-part search
 - [x] Asset details popup with clipboard copy
 - [x] Resizable pane divider (`[`/`]` between the folder tree and the asset grid)
-- [ ] Theming (colour palette configurable)
+- [x] Theming (colour palette configurable — `t` opens a theme picker with a
+      live preview; the choice is saved to the TUI's own config file)
 - [x] Managing environments from the TUI (`a` adds one through a step-by-step
       wizard, `d` removes one after a confirmation; both write PCLI2's config
       file. Tenants are fetched live from the API, so they cannot be created or

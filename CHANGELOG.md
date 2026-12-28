@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Theming: `t` opens a theme picker that lists the built-in colour themes —
+  `default`, `nord`, `gruvbox`, and `tokyo-night`. The theme under the cursor is
+  previewed live: the whole screen, the picker included, wears it as the cursor
+  moves. Enter keeps the previewed theme and remembers it for the next run; Esc
+  puts the theme back; `q` quits. A theme is a set of named *roles* — the focused
+  pane, the folder you are in, an asset's processing status — so every theme
+  keeps the same roles and only the hues change: colour stays reserved for
+  meaning, and a status can never wear the wrong colour whatever palette is on.
+- The TUI's own config file, beside PCLI2's: the chosen theme is remembered in a
+  `config.yml` in a `pcli2-tui` directory (`~/Library/Application Support/pcli2-tui/`
+  on macOS; set `PCLI2_TUI_CONFIG_DIR` to point somewhere else), written the way
+  PCLI2's own is — YAML, creating the directory when it is not there yet. A
+  missing, unparseable, or unrecognised theme is not an error: the default theme
+  is used, so the UI always has a palette.
+
+### Changed
+- The UI renders with the theme it is wearing instead of a fixed palette: every
+  colour is a theme role (accent, muted, danger, warning, success, badge), so a
+  different palette keeps every one of them and only changes the hues. The
+  default theme is the palette the UI shipped with, so a missing or unknown
+  theme renders exactly as before.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

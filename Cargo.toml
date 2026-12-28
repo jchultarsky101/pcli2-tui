@@ -33,6 +33,14 @@ crossterm = "0.29"
 # System clipboard, for copying an asset's fields (`y`). Cross-platform: the
 # native pasteboard on macOS, the selection on X11/Wayland, etc.
 arboard = "3"
+# The TUI's own settings — the chosen theme — are kept in a config file beside
+# PCLI2's, in the same config directory. `dirs` resolves that directory, and
+# the file is read and written the way PCLI2's own is: YAML via serde_norway.
+# All three are already in the dependency tree through PCLI2, so naming them
+# here adds no new compilation.
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+serde_norway = "0.9"
 
 # The profile that 'cargo dist' will build with
 [profile.dist]

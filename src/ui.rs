@@ -3,10 +3,12 @@
 //! error panel, the search input box, and the search results window.
 //!
 //! The visual language is deliberately calm (the way `mirador` is): one accent
-//! for the focused pane and the folder you are in, muted grey for chrome that
-//! is not the point (guide lines, separators, the unfocused pane), and colour
-//! reserved for meaning — asset processing status. Whatever modal is open is
-//! the only bright thing on screen; everything behind it fades back.
+//! for the focused pane and the folder you are in, muted for chrome that is not
+//! the point (guide lines, separators, the unfocused pane), and colour reserved
+//! for meaning — asset processing status. Whatever modal is open is the only
+//! bright thing on screen; everything behind it fades back. The hues come from
+//! the [`crate::theme::Theme`] the app is wearing, so a different palette keeps
+//! every one of these roles and only changes the colours.
 
 use ratatui::{
     Frame,
@@ -22,12 +24,7 @@ use ratatui::{
 
 use crate::api::ErrorOperation;
 use crate::app::{AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SortColumn};
-
-/// The focused pane's border and the folder you are in.
-const ACCENT: Color = Color::Cyan;
-/// Chrome that is not the point: tree guide lines, breadcrumb separators, the
-/// unfocused pane's border.
-const MUTED: Color = Color::DarkGray;
+use crate::theme::{THEMES, Theme};
 
 /// Widths of the asset grid's fixed columns, and the narrowest the Name column
 /// gets. When the pane is too narrow for every column at its full width, the
@@ -115,16 +112,18 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     // The popups are drawn last, on top of everything: they are modal, and
     // only one is open at a time (handle_key's priority decides which). The
     // error overlay wins over the rest (a failed search opens it on top of
-    // the results window); the environment picker floats over whatever asked
-    // for it; the help pane floats over whatever asked for it; the details
-    // popup and the threshold box float over the view that opened them — the
-    // folder grid or the search window.
+    // the results window); the environment picker and the theme picker float
+    // over whatever asked for them; the help pane floats over whatever asked
+    // for it; the details popup and the threshold box float over the view that
+    // opened them — the folder grid or the search window.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
     } else if app.picker_open() {
         render_picker(frame, app, frame.area());
+    } else if app.theme_picker_open() {
+        render_theme_picker(frame, app, frame.area());
     } else if app.help_open() {
-        render_help(frame, frame.area());
+        render_help(frame, app, frame.area());
     } else if app.detail_open() {
         render_detail_popup(frame, app, frame.area());
     } else if app.geo_input_open() {
@@ -173,20 +172,21 @@ pub fn asset_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     let mut spans = vec![Span::styled(
         " PCLI2 TUI ",
         Style::default().add_modifier(Modifier::BOLD),
     )];
 
     if let Some(env) = app.env() {
-        spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
         spans.push(Span::styled(
             format!("[{env}]"),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(theme.accent),
         ));
     }
     if let Some(tenant) = app.tenant_name() {
-        spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
         spans.push(Span::raw(format!("tenant: {tenant}")));
     }
 
@@ -197,17 +197,17 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         // in the overlay, never truncated into this one line.
         spans.push(Span::styled(
             format!("   ✗ {} failed · e to view", error.operation.label()),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme.danger),
         ));
     } else if app.request_in_flight() {
         spans.push(Span::styled(
             format!("   {} {}…", spinner_glyph(app), app.request_label()),
-            Style::default().fg(ACCENT),
+            Style::default().fg(theme.accent),
         ));
     } else {
         spans.push(Span::styled(
             format!("   {}", app.status()),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
 
@@ -228,6 +228,7 @@ fn render_error_overlay(frame: &mut Frame, app: &App, area: Rect) {
     let Some(error) = app.error() else {
         return;
     };
+    let theme = app.theme();
 
     // The box: a fixed width, as tall as the wrapped message needs. One column
     // of padding on each side keeps the text off the border.
@@ -248,14 +249,14 @@ fn render_error_overlay(frame: &mut Frame, app: &App, area: Rect) {
 
     let block = Block::default()
         .title(Line::from(vec![
-            Span::styled(" ⚠ ", Style::default().fg(Color::Red)),
+            Span::styled(" ⚠ ", Style::default().fg(theme.danger)),
             Span::styled(
                 format!("{} failed ", error.operation.label()),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red))
+        .border_style(Style::default().fg(theme.danger))
         .padding(Padding::horizontal(1));
 
     let mut lines = vec![
@@ -265,7 +266,7 @@ fn render_error_overlay(frame: &mut Frame, app: &App, area: Rect) {
     ];
     if has_folder {
         lines.push(Line::from(vec![
-            Span::styled("Folder:", Style::default().fg(MUTED)),
+            Span::styled("Folder:", Style::default().fg(theme.muted)),
             Span::raw(format!("  {}", app.active_folder_path())),
         ]));
         lines.push(Line::from(""));
@@ -337,6 +338,7 @@ fn render_detail_popup(frame: &mut Frame, app: &App, area: Rect) {
     let Some(detail) = app.detail() else {
         return;
     };
+    let theme = app.theme();
 
     // The panel sizes itself to the content so nothing is ever truncated: the
     // longest `Label: value` line sets the width (one column of padding on
@@ -368,7 +370,7 @@ fn render_detail_popup(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(" Asset details ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .title_style(Style::default().add_modifier(Modifier::BOLD))
         .padding(Padding::horizontal(1));
 
@@ -410,6 +412,7 @@ fn render_detail_popup(frame: &mut Frame, app: &App, area: Rect) {
 /// types into the query; Enter runs the search, Esc cancels. While it is open
 /// the panes behind it fade back — it is the only bright thing on screen.
 fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     let width = 56.min(area.width.saturating_sub(2));
     // Two borders, the prompt line, a blank line, and the key hints.
     let height = 5;
@@ -423,7 +426,7 @@ fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(" Search ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .padding(Padding::horizontal(1));
 
     // The text budget: borders, padding, and the cursor block. A query longer
@@ -441,9 +444,9 @@ fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(MUTED)),
+            Span::styled("> ", Style::default().fg(theme.muted)),
             Span::raw(shown),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(theme.accent)),
         ]),
         Line::from(""),
         Line::from(vec![
@@ -465,6 +468,7 @@ fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
 /// Enter runs the geometric search, Esc cancels. While it is open the panes
 /// behind it fade back — it is the only bright thing on screen.
 fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     let width = 56.min(area.width.saturating_sub(2));
     // Two borders, the prompt line, a blank line, and the key hints.
     let height = 5;
@@ -478,7 +482,7 @@ fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(" Similarity threshold ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .padding(Padding::horizontal(1));
 
     // The text budget: borders, padding, and the cursor block. A threshold
@@ -496,9 +500,9 @@ fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(MUTED)),
+            Span::styled("> ", Style::default().fg(theme.muted)),
             Span::raw(shown),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(theme.accent)),
         ]),
         Line::from(""),
         Line::from(vec![
@@ -519,13 +523,14 @@ fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
 /// centred panel. It opens on `?` and floats over whatever asked for it; it
 /// is modal — `?` or Esc closes it, q quits. Each section is one line, so the
 /// whole reference is on screen at once (it never scrolls).
-fn render_help(frame: &mut Frame, area: Rect) {
+fn render_help(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     // (section, keys) pairs: the section wears the accent, the keys follow in
     // the footer's language.
     let sections: &[(&str, &str)] = &[
         (
             "Global",
-            "q quit · r refresh / retry · e error overlay · E environment picker · / search · d details · m similar · [ ] resize · ? help",
+            "q quit · r refresh / retry · e error overlay · E environment picker · t theme · / search · d details · m similar · [ ] resize · ? help",
         ),
         (
             "Folder tree",
@@ -544,6 +549,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
         (
             "Environment picker",
             "E open · j/k move · Enter select · a add · d delete · Esc back/close · q quit",
+        ),
+        (
+            "Theme picker",
+            "t open · j/k move · Enter select · Esc back · q quit",
         ),
         ("Add wizard", "type · Enter next/add · Esc back"),
         ("Delete confirm", "y delete · Esc cancel"),
@@ -576,7 +585,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let block = Block::default()
         .title(" Keybindings ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .title_style(Style::default().add_modifier(Modifier::BOLD))
         .padding(Padding::horizontal(1));
 
@@ -590,7 +599,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
             Line::from(vec![
                 Span::styled(
                     format!("{name:<HELP_SECTION_WIDTH$} "),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(*keys),
             ])
@@ -620,12 +631,13 @@ fn render_help(frame: &mut Frame, area: Rect) {
 /// (closing the picker from stage one). It is modal over everything but the
 /// error overlay, so it clears the panes behind it like the other popups.
 fn render_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     // A dialog opened from the environment stage — the add wizard (`a`) or the
     // delete confirmation (`d`) — is the only bright thing on screen: it
     // replaces the picker's list until it is answered.
     if let Some(dialog) = app.picker_dialog() {
         match dialog {
-            PickerDialog::Add(wizard) => render_add_wizard(frame, wizard, area),
+            PickerDialog::Add(wizard) => render_add_wizard(frame, wizard, area, theme),
             PickerDialog::Delete(name) => render_delete_confirm(frame, app, name, area),
         }
         return;
@@ -672,7 +684,7 @@ fn render_picker(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .title_style(Style::default().add_modifier(Modifier::BOLD))
         .padding(Padding::horizontal(1));
 
@@ -695,11 +707,12 @@ fn render_picker(frame: &mut Frame, app: &App, area: Rect) {
 /// The environment stage's list: one line per configured environment, the
 /// cursor marked with `>` and the active one noted.
 fn env_lines(app: &App) -> Vec<Line<'_>> {
+    let theme = app.theme();
     let envs = app.picker_envs();
     if envs.is_empty() {
         return vec![Line::from(Span::styled(
             "No environments are configured.",
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ))];
     }
     envs.iter()
@@ -708,17 +721,17 @@ fn env_lines(app: &App) -> Vec<Line<'_>> {
             let cursor = index == app.picker_env_cursor();
             let mut name_style = Style::default();
             if cursor {
-                name_style = name_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+                name_style = name_style.fg(theme.accent).add_modifier(Modifier::BOLD);
             }
             let mut spans = vec![
                 Span::styled(
                     if cursor { "> " } else { "  " },
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(theme.accent),
                 ),
                 Span::styled(row.name.clone(), name_style),
             ];
             if row.is_active {
-                spans.push(Span::styled(" · active", Style::default().fg(MUTED)));
+                spans.push(Span::styled(" · active", Style::default().fg(theme.muted)));
             }
             Line::from(spans)
         })
@@ -728,23 +741,24 @@ fn env_lines(app: &App) -> Vec<Line<'_>> {
 /// The tenant stage's list: a loading note, a failure note, or one line per
 /// tenant, the cursor marked with `>` and the remembered one noted.
 fn tenant_lines(app: &App) -> Vec<Line<'_>> {
+    let theme = app.theme();
     if app.picker_tenants_loading() {
         return vec![Line::from(Span::styled(
             "Loading tenants…",
-            Style::default().fg(ACCENT),
+            Style::default().fg(theme.accent),
         ))];
     }
     if let Some(error) = app.picker_error() {
         return vec![Line::from(Span::styled(
             error.to_string(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme.danger),
         ))];
     }
     let tenants = app.picker_tenants();
     if tenants.is_empty() {
         return vec![Line::from(Span::styled(
             "No tenants are available.",
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ))];
     }
     tenants
@@ -754,12 +768,12 @@ fn tenant_lines(app: &App) -> Vec<Line<'_>> {
             let cursor = index == app.picker_tenant_cursor();
             let mut name_style = Style::default();
             if cursor {
-                name_style = name_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+                name_style = name_style.fg(theme.accent).add_modifier(Modifier::BOLD);
             }
             let mut spans = vec![
                 Span::styled(
                     if cursor { "> " } else { "  " },
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(theme.accent),
                 ),
                 Span::styled(row.name.clone(), name_style),
             ];
@@ -767,11 +781,11 @@ fn tenant_lines(app: &App) -> Vec<Line<'_>> {
             if !row.display.is_empty() && row.display != row.name {
                 spans.push(Span::styled(
                     format!(" ({})", row.display),
-                    Style::default().fg(MUTED),
+                    Style::default().fg(theme.muted),
                 ));
             }
             if Some(row.uuid) == app.picker_remembered_tenant() {
-                spans.push(Span::styled(" · current", Style::default().fg(MUTED)));
+                spans.push(Span::styled(" · current", Style::default().fg(theme.muted)));
             }
             Line::from(spans)
         })
@@ -797,6 +811,101 @@ fn picker_hints(stage_tenants: bool) -> Line<'static> {
     ])
 }
 
+/// The theme picker (`t`): a centred panel that lists the built-in themes. The
+/// cursor marks the theme under selection, which the UI previews live — the
+/// whole screen, the picker included, wears the theme as the cursor moves.
+/// Enter keeps the previewed theme and remembers it; Esc puts the theme back.
+/// It is modal over everything but the error overlay, so it clears the panes
+/// behind it like the other popups.
+fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let title = " Select theme ";
+
+    // The body: one line per theme, the cursor marked with `>`. The theme under
+    // the cursor is the one the UI is wearing (the live preview), so the cursor
+    // is the only marker the list needs. A blank line and the key hints follow,
+    // as in the other popups — and they set the width too, so a hint never
+    // wraps inside the panel.
+    let mut body: Vec<Line> = THEMES
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let cursor = index == app.theme_picker_cursor();
+            let mut name_style = Style::default();
+            if cursor {
+                name_style = name_style.fg(theme.accent).add_modifier(Modifier::BOLD);
+            }
+            Line::from(vec![
+                Span::styled(
+                    if cursor { "> " } else { "  " },
+                    Style::default().fg(theme.accent),
+                ),
+                Span::styled(candidate.name, name_style),
+            ])
+        })
+        .collect();
+    body.push(Line::from(""));
+    body.push(theme_picker_hints());
+
+    // The panel sizes itself to the content so nothing is truncated: the
+    // longest line sets the width (one column of padding on each side, as in
+    // the other popups), and the title is never narrower than the border it
+    // sits in.
+    let content_width = body
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let width = (content_width + 4)
+        .max(title.chars().count() + 2)
+        .min(area.width.saturating_sub(2) as usize) as u16;
+    // The lines, and two borders.
+    let height = (body.len() + 2).min(area.height.saturating_sub(2) as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // Clear the panel's area first: the panes behind it must not show
+    // through, in any state.
+    frame.render_widget(Clear, popup);
+
+    frame.render_widget(
+        Paragraph::new(Text::from(body))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// The theme picker's key hints — the footer's language, inside the panel.
+fn theme_picker_hints() -> Line<'static> {
+    Line::from(vec![
+        Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" move · "),
+        Span::styled("Enter", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" select · "),
+        Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" back · "),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ])
+}
+
 /// The add-environment wizard: a small centred panel that opens on `a` from the
 /// environment picker. It walks the fields in order — name, then the API, UI,
 /// and auth URLs — with the field being typed named in the title and the step
@@ -804,7 +913,7 @@ fn picker_hints(stage_tenants: bool) -> Line<'static> {
 /// advances (adding on the last field), and Esc steps back (closing the wizard
 /// from the first field). The three URL fields start at PCLI2's own defaults, so
 /// Enter accepts them as they are unless a different one is typed.
-fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect) {
+fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect, theme: &Theme) {
     let (step, total) = wizard.step_number();
     let title = format!(
         " Add environment · {} ({step}/{total}) ",
@@ -857,7 +966,7 @@ fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .title_style(Style::default().add_modifier(Modifier::BOLD))
         .padding(Padding::horizontal(1));
 
@@ -876,9 +985,9 @@ fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("> ", Style::default().fg(MUTED)),
+            Span::styled("> ", Style::default().fg(theme.muted)),
             Span::raw(shown),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(theme.accent)),
         ]),
         Line::from(wizard.error.clone().unwrap_or_default()),
         Line::from(vec![
@@ -905,6 +1014,7 @@ fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect) {
 /// one is the active environment, says the active selection will be cleared.
 /// `y` deletes, Esc cancels.
 fn render_delete_confirm(frame: &mut Frame, app: &App, name: &str, area: Rect) {
+    let theme = app.theme();
     let is_active = app
         .picker_envs()
         .iter()
@@ -940,7 +1050,7 @@ fn render_delete_confirm(frame: &mut Frame, app: &App, name: &str, area: Rect) {
     let block = Block::default()
         .title(" Confirm delete ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .title_style(Style::default().add_modifier(Modifier::BOLD))
         .padding(Padding::horizontal(1));
 
@@ -954,7 +1064,7 @@ fn render_delete_confirm(frame: &mut Frame, app: &App, name: &str, area: Rect) {
         } else {
             Line::from(vec![Span::styled(
                 warning,
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )])
         },
         Line::from(vec![
@@ -1009,6 +1119,7 @@ fn ellipsize(text: &str, width: usize) -> String {
 /// The same window shows geometric matches: it says what they are similar
 /// *to* instead of a query, and grows a Similarity column.
 fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
+    let theme = app.theme();
     // The window floats with a two-column margin on every side.
     let width = area.width.saturating_sub(4);
     let height = area.height.saturating_sub(4);
@@ -1048,7 +1159,7 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT));
+        .border_style(Style::default().fg(theme.accent));
 
     // Clear the window's area first: the panes behind it must not show
     // through the blank lines, in any state.
@@ -1125,7 +1236,11 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
                     false => column.label().to_string(),
                 };
                 let style = Style::default().add_modifier(Modifier::BOLD);
-                let style = if active { style.fg(ACCENT) } else { style };
+                let style = if active {
+                    style.fg(theme.accent)
+                } else {
+                    style
+                };
                 Cell::new(Span::styled(label, style))
             }),
     );
@@ -1145,12 +1260,12 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
                 // Assembly: the gear badge, as in the folder grid.
                 Cell::new(Span::styled(
                     if row.is_assembly { "⚙" } else { "" },
-                    Style::default().fg(Color::Magenta),
+                    Style::default().fg(theme.badge),
                 )),
                 Cell::new(row.extension.clone().unwrap_or_default()),
                 Cell::new(Span::styled(
                     row.status.clone(),
-                    Style::default().fg(status_color(&row.status)),
+                    Style::default().fg(status_color(theme, &row.status)),
                 )),
                 Cell::new(format_date(row.created_at.as_deref())),
                 Cell::new(format_date(row.updated_at.as_deref())),
@@ -1238,6 +1353,7 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
 /// under the tree cursor. When the path outgrows the line, the left-hand part
 /// scrolls off behind an ellipsis — the tail (where you are) always stays.
 fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     const SEPARATOR: &str = " › ";
     let separator_width = SEPARATOR.chars().count();
 
@@ -1263,19 +1379,21 @@ fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
         while start < names.len() && joined_width(start) + 2 > area.width as usize {
             start += 1;
         }
-        prefix.push(Span::styled("… ", Style::default().fg(MUTED)));
+        prefix.push(Span::styled("… ", Style::default().fg(theme.muted)));
     }
 
     let mut spans = prefix;
     for (index, name) in names.iter().enumerate().skip(start) {
         if index > start {
-            spans.push(Span::styled(SEPARATOR, Style::default().fg(MUTED)));
+            spans.push(Span::styled(SEPARATOR, Style::default().fg(theme.muted)));
         }
         let style = if index + 1 == names.len() {
             // The folder you are on: full brightness.
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
         } else if index == 0 {
-            Style::default().fg(MUTED)
+            Style::default().fg(theme.muted)
         } else {
             Style::default()
         };
@@ -1286,6 +1404,7 @@ fn render_breadcrumb(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
+    let theme = app.theme();
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
@@ -1298,7 +1417,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let block = Block::default()
         .title(tree_title(app))
         .borders(Borders::ALL)
-        .border_style(pane_border(focused));
+        .border_style(pane_border(focused, theme));
 
     if app.loading() && app.rows().is_empty() {
         frame.render_widget(
@@ -1346,7 +1465,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
                 prefix.push_str(if row.is_last { "└─ " } else { "├─ " });
             }
             if !prefix.is_empty() {
-                spans.push(Span::styled(prefix, Style::default().fg(MUTED)));
+                spans.push(Span::styled(prefix, Style::default().fg(theme.muted)));
             }
 
             let indicator = match (row.has_children, row.expanded) {
@@ -1360,7 +1479,9 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             if row.uuid.is_some() && row.uuid == active {
                 spans.push(Span::styled(
                     row.name.clone(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ));
             } else {
                 spans.push(Span::raw(row.name.clone()));
@@ -1395,6 +1516,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
 }
 
 fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
+    let theme = app.theme();
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
@@ -1419,7 +1541,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(pane_border(focused));
+        .border_style(pane_border(focused, theme));
 
     if app.assets_loading() {
         frame.render_widget(
@@ -1475,7 +1597,11 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             false => column.label().to_string(),
         };
         let style = Style::default().add_modifier(Modifier::BOLD);
-        let style = if active { style.fg(ACCENT) } else { style };
+        let style = if active {
+            style.fg(theme.accent)
+        } else {
+            style
+        };
         Cell::new(Span::styled(label, style))
     }));
 
@@ -1489,12 +1615,12 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
                 // Assembly: the gear badge lives here now, not in the name.
                 Cell::new(Span::styled(
                     if asset.is_assembly { "⚙" } else { "" },
-                    Style::default().fg(Color::Magenta),
+                    Style::default().fg(theme.badge),
                 )),
                 Cell::new(asset.extension.clone().unwrap_or_default()),
                 Cell::new(Span::styled(
                     asset.status.clone(),
-                    Style::default().fg(status_color(&asset.status)),
+                    Style::default().fg(status_color(theme, &asset.status)),
                 )),
                 Cell::new(format_date(asset.created_at.as_deref())),
                 Cell::new(format_date(asset.updated_at.as_deref())),
@@ -1617,6 +1743,7 @@ fn render_frozen_table(
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
     // (key, action) pairs: the key wears the bold, the action stays quiet, and
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
@@ -1649,6 +1776,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("q", "quit"),
             ],
         }
+    } else if app.theme_picker_open() {
+        // The theme picker previews live and closes on Esc.
+        &[
+            ("j/k", "move"),
+            ("Enter", "select"),
+            ("Esc", "back"),
+            ("q", "quit"),
+        ]
     } else if app.help_open() {
         // The help pane closes on `?` or Esc and quits on q.
         &[("? / Esc", "close"), ("q", "quit")]
@@ -1705,14 +1840,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::raw(" ")];
     for (index, (key, action)) in hints.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+            spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
         }
         spans.push(Span::styled(
             *key,
             Style::default().add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(*action, Style::default().fg(MUTED)));
+        spans.push(Span::styled(*action, Style::default().fg(theme.muted)));
     }
     spans.push(Span::raw(" "));
 
@@ -1721,11 +1856,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The focused pane wears the accent; the other one fades back (the way
 /// mirador keeps exactly one thing at full brightness).
-fn pane_border(focused: bool) -> Style {
+fn pane_border(focused: bool, theme: &Theme) -> Style {
     if focused {
-        Style::default().fg(ACCENT)
+        Style::default().fg(theme.accent)
     } else {
-        Style::default().fg(MUTED)
+        Style::default().fg(theme.muted)
     }
 }
 
@@ -1739,9 +1874,10 @@ fn tree_title(app: &App) -> String {
 }
 
 /// Colour an asset's processing status by what it means, not how it reads:
-/// finished is green, in-flight is yellow, broken is red, anything else (the
-/// API's raw "missing", unknown futures) stays quiet grey.
-fn status_color(status: &str) -> Color {
+/// finished wears the theme's success, in-flight its warning, broken its
+/// danger, anything else (the API's raw "missing", unknown futures) stays quiet
+/// with its muted.
+fn status_color(theme: &Theme, status: &str) -> Color {
     let status = status.to_lowercase();
     if status.contains("finish")
         || status.contains("done")
@@ -1749,18 +1885,18 @@ fn status_color(status: &str) -> Color {
         || status.contains("ready")
         || status.contains("success")
     {
-        Color::Green
+        theme.success
     } else if status.contains("error") || status.contains("fail") {
-        Color::Red
+        theme.danger
     } else if status.contains("process")
         || status.contains("pending")
         || status.contains("wait")
         || status.contains("queue")
         || status.contains("upload")
     {
-        Color::Yellow
+        theme.warning
     } else {
-        MUTED
+        theme.muted
     }
 }
 
@@ -1779,7 +1915,7 @@ mod tests {
     use super::*;
     use crate::api::UiMsg;
     use crate::app::{AssetRow, SearchRow};
-    use crate::test_support::{PICKER_CONFIG, with_temp_config};
+    use crate::test_support::{PICKER_CONFIG, with_temp_config, with_temp_tui_config};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -2397,5 +2533,47 @@ mod tests {
             assert!(footer.contains("Enter switch"));
             assert!(footer.contains("Esc back"));
         });
+    }
+
+    // ----- the theme picker -----
+
+    #[test]
+    fn the_theme_picker_lists_the_built_in_themes() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+
+            let screen = screen_sized(&app, 100, 24);
+            // The panel names itself and lists every built-in theme.
+            assert!(screen.contains("Select theme"));
+            assert!(screen.contains("default"));
+            assert!(screen.contains("nord"));
+            assert!(screen.contains("gruvbox"));
+            assert!(screen.contains("tokyo-night"));
+            // The footer carries the picker's keys, not the pane's.
+            let footer = screen.lines().last().unwrap_or_default();
+            assert!(footer.contains("Enter select"));
+            assert!(footer.contains("Esc back"));
+        });
+    }
+
+    #[test]
+    fn the_status_and_border_colours_wear_the_theme_roles() {
+        // A theme keeps every role and only changes the hues: the status and
+        // border colours are the theme's roles, never a fixed colour.
+        let theme = Theme::by_name("nord");
+        // Status by meaning: finished wears the theme's success, in-flight its
+        // warning, broken its danger, anything else its muted.
+        assert_eq!(status_color(&theme, "finished"), theme.success);
+        assert_eq!(status_color(&theme, "done"), theme.success);
+        assert_eq!(status_color(&theme, "processing"), theme.warning);
+        assert_eq!(status_color(&theme, "pending"), theme.warning);
+        assert_eq!(status_color(&theme, "error"), theme.danger);
+        assert_eq!(status_color(&theme, "failed"), theme.danger);
+        assert_eq!(status_color(&theme, "missing"), theme.muted);
+        // The focused pane wears the accent, the other fades back.
+        assert_eq!(pane_border(true, &theme), Style::default().fg(theme.accent));
+        assert_eq!(pane_border(false, &theme), Style::default().fg(theme.muted));
     }
 }

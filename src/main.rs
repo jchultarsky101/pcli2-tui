@@ -6,6 +6,7 @@
 
 mod api;
 mod app;
+mod theme;
 mod ui;
 
 use std::io::{self, Stdout};
@@ -179,6 +180,28 @@ environments:
         body();
         // SAFETY: the lock is still held.
         unsafe { std::env::remove_var("PCLI2_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// Runs `body` with `PCLI2_TUI_CONFIG_DIR` pointed at a temporary
+    /// directory, so a test's reads and writes of the TUI's own config (the
+    /// chosen theme) are hermetic.
+    ///
+    /// The variable is process-global, so — as with [`with_temp_config`] — a
+    /// mutex serialises every user of it: only one runs at a time, and the
+    /// variable is only set while that one holds the lock. It is a separate
+    /// lock from [`with_temp_config`]'s because the two set different
+    /// variables and never race each other.
+    pub(crate) fn with_temp_tui_config(body: impl FnOnce()) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("pcli2-tui-tui-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create the temp TUI config dir");
+        // SAFETY: the lock above serialises every writer of this variable.
+        unsafe { std::env::set_var("PCLI2_TUI_CONFIG_DIR", &path) };
+        body();
+        // SAFETY: the lock is still held.
+        unsafe { std::env::remove_var("PCLI2_TUI_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&path);
     }
 }

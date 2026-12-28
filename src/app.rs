@@ -19,6 +19,7 @@ use pcli2::configuration::{
 use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, ErrorOperation, UiMsg};
+use crate::theme::{THEMES, Theme, load_theme, save_theme};
 use crate::ui::{UiState, asset_row_at, pane_areas, tree_row_at};
 
 /// How far one mouse-wheel notch moves the cursor.
@@ -557,6 +558,18 @@ pub struct App {
     /// its lists. It is modal over them.
     picker_dialog: Option<PickerDialog>,
 
+    /// The colour palette the UI renders with.
+    theme: Theme,
+    /// True while the theme picker (`t`) is open. It is modal over everything
+    /// but the error overlay: it lists the built-in themes and previews the
+    /// one under the cursor live.
+    theme_picker_open: bool,
+    /// Index into [`THEMES`].
+    theme_picker_cursor: usize,
+    /// The theme the UI was wearing when the theme picker opened, so Esc can
+    /// put it back when the pick is abandoned.
+    theme_picker_original: Theme,
+
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
     page_size: usize,
@@ -633,6 +646,10 @@ impl App {
             picker_error: None,
             picker_remembered_tenant: None,
             picker_dialog: None,
+            theme: load_theme(),
+            theme_picker_open: false,
+            theme_picker_cursor: 0,
+            theme_picker_original: Theme::default(),
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -870,6 +887,21 @@ impl App {
         self.picker_dialog.as_ref()
     }
 
+    /// The colour palette the UI renders with.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// True while the theme picker (`t`) is open.
+    pub fn theme_picker_open(&self) -> bool {
+        self.theme_picker_open
+    }
+
+    /// Index into [`THEMES`] of the theme under the theme picker's cursor.
+    pub fn theme_picker_cursor(&self) -> usize {
+        self.theme_picker_cursor
+    }
+
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -1020,6 +1052,14 @@ impl App {
             return self.handle_picker_key(key, cmd_tx);
         }
 
+        // The theme picker is modal over everything but the error overlay: it
+        // lists the themes and previews the one under the cursor, taking every
+        // key except the ones that act on it. Navigation underneath stays
+        // frozen until it is dismissed.
+        if self.theme_picker_open {
+            return self.handle_theme_picker_key(key);
+        }
+
         // The help pane is modal over everything but the error overlay: it
         // takes every key except the ones that act on it (`?`/Esc close,
         // q/Ctrl-c quit). Navigation underneath stays frozen until it is
@@ -1092,6 +1132,12 @@ impl App {
             // environments and tenants and switch the active selection.
             KeyCode::Char('E') => {
                 self.open_picker();
+                return false;
+            }
+            // `t` opens the theme picker: the colour palette the UI renders
+            // with, previewed live as the cursor moves.
+            KeyCode::Char('t') => {
+                self.open_theme_picker();
                 return false;
             }
             // The header chip's "e to view": reopen the overlay for the last
@@ -1522,6 +1568,78 @@ impl App {
             tenant_name: tenant.name.clone(),
             tenant_display: tenant.display.clone(),
         });
+    }
+
+    /// Open the theme picker (`t`): the built-in themes, the one the UI is
+    /// wearing under the cursor. The picker is modal over everything but the
+    /// error overlay.
+    fn open_theme_picker(&mut self) {
+        // The cursor starts on the theme the UI is wearing, when it is one of
+        // the built-ins (it always is — the theme comes from this list).
+        self.theme_picker_cursor = THEMES
+            .iter()
+            .position(|theme| theme.name == self.theme.name)
+            .unwrap_or(0);
+        // Remember what the UI was wearing, so Esc can put it back.
+        self.theme_picker_original = self.theme;
+        self.theme_picker_open = true;
+    }
+
+    /// Fold a key into the open theme picker. `j`/`k` and the arrows move the
+    /// cursor, previewing the theme under it live; Enter keeps the previewed
+    /// theme and remembers it; Esc puts the theme back; q/Ctrl-c quits. Every
+    /// other key is ignored while the picker is open.
+    fn handle_theme_picker_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.theme_picker_cursor + 1 < THEMES.len() {
+                    self.theme_picker_cursor += 1;
+                    self.preview_theme();
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.theme_picker_cursor = self.theme_picker_cursor.saturating_sub(1);
+                self.preview_theme();
+            }
+            KeyCode::Enter => {
+                self.apply_theme();
+                self.theme_picker_open = false;
+            }
+            KeyCode::Esc => {
+                // The pick is abandoned: put the theme back.
+                self.theme = self.theme_picker_original;
+                self.theme_picker_open = false;
+            }
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Wear the theme under the theme picker's cursor (the live preview).
+    fn preview_theme(&mut self) {
+        if let Some(theme) = THEMES.get(self.theme_picker_cursor) {
+            self.theme = *theme;
+        }
+    }
+
+    /// Keep the theme under the theme picker's cursor: wear it and remember it
+    /// in the config. A config that cannot be written is said so in the status
+    /// line — the theme is still worn for this run.
+    fn apply_theme(&mut self) {
+        self.preview_theme();
+        let name = self.theme.name;
+        match save_theme(name) {
+            Ok(()) => self.status = format!("Theme: {name}"),
+            Err(e) => self.status = format!("Could not remember the theme: {e}"),
+        }
     }
 
     /// Fold a key into the dialog opened from the picker's environment stage:
@@ -4370,5 +4488,91 @@ environments:
                 );
             },
         );
+    }
+
+    // ----- the theme picker -----
+
+    use crate::test_support::with_temp_tui_config;
+
+    #[test]
+    fn the_theme_picker_opens_with_the_current_theme_under_the_cursor() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+
+            assert!(app.theme_picker_open());
+            // The default theme is listed first, so it starts under the cursor.
+            assert_eq!(app.theme_picker_cursor(), 0);
+            assert_eq!(app.theme(), &THEMES[0]);
+        });
+    }
+
+    #[test]
+    fn moving_the_theme_picker_previews_the_theme_live() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+
+            // The theme under the cursor is worn immediately...
+            assert_eq!(app.theme(), &THEMES[1]);
+            // ...and `k` walks back to it.
+            app.handle_key(key(KeyCode::Char('k')), &tx);
+            assert_eq!(app.theme(), &THEMES[0]);
+        });
+    }
+
+    #[test]
+    fn entering_a_theme_keeps_it_and_remembers_it() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+            app.handle_key(key(KeyCode::Char('j')), &tx); // preview the next theme
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            assert!(!app.theme_picker_open());
+            assert_eq!(app.theme(), &THEMES[1]);
+            assert_eq!(app.status(), format!("Theme: {}", THEMES[1].name));
+            // What the next run reads is what this run kept.
+            assert_eq!(load_theme(), THEMES[1]);
+        });
+    }
+
+    #[test]
+    fn esc_puts_the_theme_back() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+            app.handle_key(key(KeyCode::Char('j')), &tx); // preview the next theme
+            app.handle_key(key(KeyCode::Esc), &tx);
+
+            assert!(!app.theme_picker_open());
+            // The abandoned pick leaves the theme it was wearing...
+            assert_eq!(app.theme(), &THEMES[0]);
+            // ...and remembers nothing.
+            assert_eq!(load_theme(), Theme::default());
+        });
+    }
+
+    #[test]
+    fn q_quits_from_the_theme_picker() {
+        with_temp_tui_config(|| {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('t')), &tx);
+            let quit = app.handle_key(key(KeyCode::Char('q')), &tx);
+
+            assert!(quit);
+            assert!(app.should_quit);
+        });
     }
 }
