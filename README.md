@@ -161,6 +161,10 @@ irm https://github.com/jchultarsky101/pcli2-tui/releases/latest/download/pcli2-t
 brew install jchultarsky101/pcli2-tui/pcli2-tui
 ```
 
+Homebrew will not install from a tap you have not trusted. If the command
+above refuses with *Refusing to load formula … from untrusted tap*, run
+`brew trust jchultarsky101/pcli2-tui` once and install again.
+
 The installers place `pcli2-tui` — and an updater that keeps it current — in
 Cargo's bin directory (`~/.cargo/bin` on macOS, `%USERPROFILE%\.cargo\bin` on
 Windows), like PCLI2; make sure that directory is on your `PATH`.
