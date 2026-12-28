@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
 ### Added
 - Two-pane folder/asset browser TUI: a navigable folder tree (expand/collapse,
   active-folder selection) on the left and the selected folder's asset grid on
