@@ -1,5 +1,6 @@
-//! Theming: the colour palette the UI renders with, and the one setting the
-//! TUI remembers between runs — the chosen theme.
+//! Theming and the TUI's own settings: the colour palette the UI renders with,
+//! and what it remembers between runs — the chosen theme and the download
+//! directory.
 //!
 //! The palette is a set of named *roles*, not free-form colours: colour is
 //! reserved for meaning (the focused pane, the folder you are in, an asset's
@@ -107,6 +108,11 @@ pub struct TuiConfig {
     /// The theme's name. Unset means the default theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// The directory downloads go to. Unset means the platform's download
+    /// directory (~/Downloads). A leading `~` is expanded to the home
+    /// directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<String>,
 }
 
 impl TuiConfig {
@@ -170,6 +176,35 @@ pub fn save_theme(name: &str) -> Result<(), String> {
     config.save()
 }
 
+/// The directory downloads go to: the config's `download_dir` when it names a
+/// non-empty one, else the platform's download directory (`~/Downloads`), else
+/// the home directory. A leading `~` in the configured value is expanded to the
+/// home directory, so `~/models` and `/Users/me/models` mean the same thing.
+pub fn load_download_dir() -> PathBuf {
+    let configured = TuiConfig::load()
+        .download_dir
+        .map(|dir| expand_tilde(&dir))
+        .filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = configured {
+        return dir;
+    }
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Expand a leading `~` (or `~/`) to the home directory. A value that does not
+/// start with `~` is used as it is.
+fn expand_tilde(dir: &str) -> PathBuf {
+    match dir {
+        "~" => dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")),
+        _ if dir.starts_with("~/") => dirs::home_dir()
+            .map(|home| home.join(&dir[2..]))
+            .unwrap_or_else(|| PathBuf::from(dir)),
+        _ => PathBuf::from(dir),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +260,61 @@ mod tests {
             save_theme("gruvbox").expect("save gruvbox");
             assert_eq!(load_theme(), Theme::by_name("gruvbox"));
         });
+    }
+
+    #[test]
+    fn the_default_download_dir_is_the_platform_one() {
+        // With no config naming a directory, the platform's download directory
+        // (~/Downloads) is what downloads go to.
+        with_temp_tui_config(|| {
+            let dir = load_download_dir();
+            let expected = dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")));
+            assert_eq!(Some(dir), expected);
+        });
+    }
+
+    #[test]
+    fn a_configured_download_dir_wins_and_a_tilde_is_expanded() {
+        with_temp_tui_config(|| {
+            // Write a config naming a directory, then read it back.
+            let mut config = TuiConfig::load();
+            config.download_dir = Some("~/models".to_string());
+            config.save().expect("save the config");
+
+            let dir = load_download_dir();
+            let home = dirs::home_dir().expect("a home directory");
+            assert_eq!(dir, home.join("models"));
+        });
+    }
+
+    #[test]
+    fn an_empty_download_dir_falls_back_to_the_platform_one() {
+        with_temp_tui_config(|| {
+            let mut config = TuiConfig::load();
+            config.download_dir = Some(String::new());
+            config.save().expect("save the config");
+
+            let expected = dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")));
+            assert_eq!(Some(load_download_dir()), expected);
+        });
+    }
+
+    #[test]
+    fn expand_tilde_leaves_other_paths_alone() {
+        let home = dirs::home_dir().expect("a home directory");
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/x"), home.join("x"));
+        assert_eq!(
+            expand_tilde("/abs/path"),
+            std::path::PathBuf::from("/abs/path")
+        );
+        assert_eq!(
+            expand_tilde("relative"),
+            std::path::PathBuf::from("relative")
+        );
+        // A `~` that is not the whole first segment is not the home directory.
+        assert_eq!(expand_tilde("~user/x"), std::path::PathBuf::from("~user/x"));
     }
 }

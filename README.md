@@ -97,6 +97,28 @@ you are logged in with `pcli2`, the TUI just works.
   the system clipboard. It floats over the open search results window (which
   stays on screen underneath) or the folder grid.
 
+### Upload & download
+
+- **Download**: `o` streams the selected asset — from the folder grid or the open
+  search results window, the same asset context as `d`/`m` — to the download
+  directory. PCLI2 writes it atomically (a `.part` file renamed into place only
+  once it has arrived whole), so a large model is never held in memory and a
+  failed transfer leaves no half-written file.
+- **Unique names**: a download never overwrites a file already in the download
+  directory — or one a transfer in flight is writing — so the name is numbered
+  (`model (1).step`, `model (2).step`, …) instead.
+- **Upload**: `u` opens a file picker that browses the local filesystem; Enter on
+  a file uploads it into the folder whose assets are shown in the grid. The
+  worker resolves the folder's path with PCLI2's own helper, so the asset lands
+  exactly where the `pcli2` CLI would have put it. A folder must be open first —
+  the tenant root is not a folder the picker can name.
+- **Never replaces**: an upload whose name is already an asset in that folder is
+  refused (the picker stays open so another file can be chosen); the TUI does not
+  replace or delete existing assets. A successful upload refreshes the folder's
+  listing so the new asset appears.
+- **The download directory** is the TUI's own setting (`download_dir` in its
+  config file), defaulting to the platform's download directory.
+
 ### Environment & tenants
 
 - **Environment and tenant picker**: `E` opens a modal picker that walks the
@@ -219,6 +241,8 @@ Vim-style bindings have arrow-key aliases.
 | `/` | Open the search input box (search the whole tenant) |
 | `d` | Open the details popup for the selected asset |
 | `m` | Open the similarity threshold box (geometric search) |
+| `o` | Download the selected asset to the download directory |
+| `u` | Open the file picker to upload a file into the folder shown |
 | `[` / `]` | Shrink / grow the folder tree (move the pane divider) |
 | `?` | Open the help pane |
 
@@ -259,6 +283,7 @@ Vim-style bindings have arrow-key aliases.
 | `r` | Run the search again |
 | `d` | Open the details popup |
 | `m` | Open the similarity threshold box |
+| `o` | Download the match under the cursor |
 | `Esc` | Close the window |
 
 ### Input boxes
@@ -289,6 +314,18 @@ The search box (`/`) and the threshold box (`m`) share these:
 | `j` / `k` | Move down / up (previews the theme live) |
 | `Enter` | Keep the theme and remember it |
 | `Esc` | Put the theme back |
+| `q` | Quit |
+
+### File picker
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up |
+| `PgDn` / `PgUp` | Page down / up |
+| `g` / `G` | Jump to top / bottom |
+| `Enter` | Open folder · upload the file under the cursor |
+| `h` | Up one level |
+| `Esc` | Cancel |
 | `q` | Quit |
 
 ### Add wizard / delete confirmation
@@ -345,7 +382,9 @@ the two never interfere.
   PCLI2's — `~/Library/Application Support/pcli2-tui/` on macOS,
   `~/.config/pcli2-tui/` on Linux, `%APPDATA%\pcli2-tui\` on Windows. Set
   `PCLI2_TUI_CONFIG_DIR` to point somewhere else. It holds the theme the `t`
-  picker remembers; a missing or unrecognised theme falls back to the default.
+  picker remembers and the `download_dir` the `o` key downloads to; a missing or
+  unrecognised theme falls back to the default, and an unset `download_dir` falls
+  back to the platform's download directory.
 
 ---
 
@@ -358,7 +397,7 @@ the two never interfere.
 - **API worker** is a background task that owns the PCLI2 client. It runs the
   startup sequence (load configuration, resolve credentials and tenant, fetch the
   folder hierarchy) and then handles commands — listing assets, searching,
-  switching environment or tenant.
+  downloading and uploading, switching environment or tenant.
 
 The two communicate over unbounded channels, so a slow or failed request never
 freezes the interface: the activity spinner shows a request in flight, and a
@@ -399,7 +438,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
       wizard, `d` removes one after a confirmation; both write PCLI2's config
       file. Tenants are fetched live from the API, so they cannot be created or
       removed locally.)
-- [ ] Upload / download from the TUI
+- [x] Upload / download from the TUI (`u` opens a file picker to upload a file
+      into the folder shown in the grid; `o` downloads the selected asset to the
+      download directory, never overwriting a file already there)
 - [x] Installer and updater scripts — binaries installable from GitHub Releases
       (macOS Apple Silicon, Windows), like PCLI2
 

@@ -112,12 +112,15 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     // The popups are drawn last, on top of everything: they are modal, and
     // only one is open at a time (handle_key's priority decides which). The
     // error overlay wins over the rest (a failed search opens it on top of
-    // the results window); the environment picker and the theme picker float
-    // over whatever asked for them; the help pane floats over whatever asked
-    // for it; the details popup and the threshold box float over the view that
-    // opened them — the folder grid or the search window.
+    // the results window); the file picker floats over the folder view that
+    // opened it; the environment picker and the theme picker float over
+    // whatever asked for them; the help pane floats over whatever asked for it;
+    // the details popup and the threshold box float over the view that opened
+    // them — the folder grid or the search window.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
+    } else if app.file_picker_open() {
+        render_file_picker(frame, app, frame.area());
     } else if app.picker_open() {
         render_picker(frame, app, frame.area());
     } else if app.theme_picker_open() {
@@ -530,7 +533,7 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let sections: &[(&str, &str)] = &[
         (
             "Global",
-            "q quit · r refresh / retry · e error overlay · E environment picker · t theme · / search · d details · m similar · [ ] resize · ? help",
+            "q quit · r refresh / retry · e error overlay · E environment picker · t theme · / search · d details · m similar · o download · u upload · [ ] resize · ? help",
         ),
         (
             "Folder tree",
@@ -542,7 +545,7 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         ),
         (
             "Search results",
-            "j/k move · ←/→ scroll · s/S sort · PgUp/PgDn page · r again · d details · m similar · Esc close",
+            "j/k move · ←/→ scroll · s/S sort · PgUp/PgDn page · r again · d details · m similar · o download · Esc close",
         ),
         ("Search box", "type · Enter search · Esc cancel"),
         ("Threshold box", "type · Enter search · Esc cancel"),
@@ -553,6 +556,10 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         (
             "Theme picker",
             "t open · j/k move · Enter select · Esc back · q quit",
+        ),
+        (
+            "File picker",
+            "u open · j/k move · PgUp/PgDn page · g/G top/bottom · Enter open/upload · h up · Esc cancel · q quit",
         ),
         ("Add wizard", "type · Enter next/add · Esc back"),
         ("Delete confirm", "y delete · Esc cancel"),
@@ -901,6 +908,137 @@ fn theme_picker_hints() -> Line<'static> {
         Span::raw(" select · "),
         Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" back · "),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ])
+}
+
+/// The file picker (`u`): a centred panel that browses the local filesystem so
+/// a file can be chosen for upload. The directory being browsed heads the list,
+/// then `..` (when there is a level above), then folders, then files. Enter
+/// opens a folder or uploads the file under the cursor; a directory that cannot
+/// be read is shown in place of the list. The panel sizes itself to the content
+/// and, when the directory overflows the terminal, scrolls a window of entries
+/// around the cursor.
+fn render_file_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let Some(picker) = app.file_picker() else {
+        return;
+    };
+    let title = " Upload file ";
+
+    // The entries that fit: the terminal height less the two borders, the popup
+    // margin, the directory line, a blank line, and the hints. When the
+    // directory overflows, the cursor stays in view (centred when possible).
+    let chrome = 7;
+    let room = (area.height as usize).saturating_sub(chrome);
+    let (offset, visible) = if picker.entries.len() <= room {
+        (0, picker.entries.len())
+    } else {
+        let offset = picker
+            .cursor
+            .saturating_sub(room / 2)
+            .min(picker.entries.len() - room);
+        (offset, room)
+    };
+
+    let mut body: Vec<Line> = Vec::new();
+    body.push(Line::from(vec![Span::styled(
+        picker.dir.display().to_string(),
+        Style::default().fg(theme.muted),
+    )]));
+    if let Some(error) = &picker.error {
+        body.push(Line::from(vec![Span::styled(
+            error.clone(),
+            Style::default().fg(theme.danger),
+        )]));
+    } else if picker.entries.is_empty() {
+        body.push(Line::from(vec![Span::styled(
+            "(empty directory)".to_string(),
+            Style::default().fg(theme.muted),
+        )]));
+    } else {
+        for (index, entry) in picker.entries.iter().enumerate().skip(offset).take(visible) {
+            let cursor = index == picker.cursor;
+            let mut name = entry.name.clone();
+            // Folders carry a trailing slash; the synthetic `..` does not.
+            if entry.is_dir && !entry.is_parent {
+                name.push('/');
+            }
+            let mut style = Style::default();
+            if cursor {
+                style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+            } else if entry.is_parent {
+                style = style.fg(theme.muted);
+            }
+            body.push(Line::from(vec![
+                Span::styled(
+                    if cursor { "> " } else { "  " },
+                    Style::default().fg(theme.accent),
+                ),
+                Span::styled(name, style),
+            ]));
+        }
+    }
+    body.push(Line::from(""));
+    body.push(file_picker_hints());
+
+    // The panel sizes itself to the content so nothing is truncated: the
+    // longest line sets the width (one column of padding on each side, as in
+    // the other popups), and the title is never narrower than the border it
+    // sits in.
+    let content_width = body
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let width = (content_width + 4)
+        .max(title.chars().count() + 2)
+        .min(area.width.saturating_sub(2) as usize) as u16;
+    // The lines, and two borders.
+    let height = (body.len() + 2).min(area.height.saturating_sub(2) as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // Clear the panel's area first: the panes behind it must not show
+    // through, in any state.
+    frame.render_widget(Clear, popup);
+
+    frame.render_widget(
+        Paragraph::new(Text::from(body))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// The file picker's key hints — the footer's language, inside the panel.
+fn file_picker_hints() -> Line<'static> {
+    Line::from(vec![
+        Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" move · "),
+        Span::styled("Enter", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" open/upload · "),
+        Span::styled("h", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" up · "),
+        Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" cancel · "),
         Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" quit"),
     ])
@@ -1408,6 +1546,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
+        || app.file_picker_open()
         || app.help_open()
         || app.detail_open()
         || app.geo_input_open()
@@ -1520,6 +1659,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
+        || app.file_picker_open()
         || app.help_open()
         || app.detail_open()
         || app.geo_input_open()
@@ -1748,7 +1888,17 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
-    let hints: &[(&str, &str)] = if app.picker_open() {
+    let hints: &[(&str, &str)] = if app.file_picker_open() {
+        // The file picker browses the local filesystem for an upload.
+        &[
+            ("j/k", "move"),
+            ("PgUp/PgDn", "page"),
+            ("Enter", "open/upload"),
+            ("h", "up"),
+            ("Esc", "cancel"),
+            ("q", "quit"),
+        ]
+    } else if app.picker_open() {
         // The environment picker's own hints, per stage — or, while a dialog
         // opened from the environment stage is up, the dialog's.
         match app.picker_dialog() {
@@ -1801,6 +1951,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("PgUp/PgDn", "page"),
             ("d", "details"),
             ("m", "similar"),
+            ("o", "download"),
             ("r", "search again"),
             ("Esc", "close"),
             ("q", "quit"),
@@ -1816,6 +1967,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("[ ]", "resize"),
                 ("d", "details"),
                 ("m", "similar"),
+                ("o", "download"),
+                ("u", "upload"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -1830,6 +1983,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("[ ]", "resize"),
                 ("d", "details"),
                 ("m", "similar"),
+                ("o", "download"),
+                ("u", "upload"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -2575,5 +2730,66 @@ mod tests {
         // The focused pane wears the accent, the other fades back.
         assert_eq!(pane_border(true, &theme), Style::default().fg(theme.accent));
         assert_eq!(pane_border(false, &theme), Style::default().fg(theme.muted));
+    }
+
+    // ----- the file picker (upload) -----
+
+    #[test]
+    fn the_file_picker_lists_the_directory_and_keys() {
+        with_temp_tui_config(|| {
+            // A download directory with known contents: one subfolder and one
+            // file. The picker lists the folder, then the file.
+            let dir = std::env::temp_dir().join(format!("pcli2-tui-ui-picker-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("inner")).expect("create the subfolder");
+            std::fs::write(dir.join("alpha.stl"), b"alpha").expect("write alpha.stl");
+            // Point the TUI's download directory at it.
+            let config_dir = std::env::var("PCLI2_TUI_CONFIG_DIR").expect("the config dir");
+            std::fs::write(
+                std::path::Path::new(&config_dir).join("config.yml"),
+                format!("download_dir: {}\n", dir.display()),
+            )
+            .expect("write the TUI config");
+
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+
+            let screen = screen_sized(&app, 100, 24);
+            // The panel names itself and lists the directory's folders and files.
+            assert!(screen.contains("Upload file"));
+            assert!(screen.contains("inner"));
+            assert!(screen.contains("alpha.stl"));
+            // The footer carries the picker's keys, not the pane's.
+            let footer = screen.lines().last().unwrap_or_default();
+            assert!(footer.contains("open/upload"));
+            assert!(footer.contains("cancel"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn the_file_picker_says_so_when_the_directory_cannot_be_read() {
+        with_temp_tui_config(|| {
+            // Point the download directory at a path that does not exist.
+            let dir = std::env::temp_dir().join(format!("pcli2-tui-ui-gone-{}", Uuid::new_v4()));
+            let config_dir = std::env::var("PCLI2_TUI_CONFIG_DIR").expect("the config dir");
+            std::fs::write(
+                std::path::Path::new(&config_dir).join("config.yml"),
+                format!("download_dir: {}\n", dir.display()),
+            )
+            .expect("write the TUI config");
+
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+
+            // The picker still opens, but shows the failure in place of the list.
+            assert!(app.file_picker_open());
+            let screen = screen_sized(&app, 100, 24);
+            assert!(screen.contains("Could not read"));
+        });
     }
 }

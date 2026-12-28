@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -436,11 +437,95 @@ pub fn file_extension(name: &str) -> Option<String> {
         .filter(|extension| !extension.is_empty())
 }
 
+/// A byte count in human-readable form for the status line: `847 B`, `1.2 MB`.
+/// Under 1 KiB it is a plain byte count; above it the count is divided by 1024
+/// per step and shown with one decimal place.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// A destination path in `dir` for a file named `name` that overwrites nothing:
+/// `name` itself when it is free, else `name (1)`, `name (2)`, … before the
+/// extension. PCLI2 streams a download into `<name>.part` and renames it into
+/// place only once it has arrived whole, so a transfer in flight holds the name
+/// too — both are treated as taken.
+pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
+    let base = dir.join(name);
+    if !dest_taken(&base) {
+        return base;
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !extension.is_empty() => {
+            (stem.to_string(), format!(".{extension}"))
+        }
+        _ => (name.to_string(), String::new()),
+    };
+    let mut index = 1;
+    loop {
+        let candidate = dir.join(format!("{stem} ({index}){extension}"));
+        if !dest_taken(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// Whether `dest` is taken: the file is there, or a download of it is in flight
+/// (PCLI2's `<name>.part` temporary file).
+fn dest_taken(dest: &Path) -> bool {
+    if dest.exists() {
+        return true;
+    }
+    dest.file_name().is_some_and(|name| {
+        dest.with_file_name(format!("{}.part", name.to_string_lossy()))
+            .exists()
+    })
+}
+
 /// Which pane has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Tree,
     Assets,
+}
+
+/// One entry in the file picker's directory listing.
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    /// The entry's name, not its full path.
+    pub name: String,
+    /// Whether this is a directory: the picker descends into it on Enter.
+    pub is_dir: bool,
+    /// The synthetic `..` row that goes up one level. It is not a real entry.
+    pub is_parent: bool,
+}
+
+/// The open file picker (`u`): a modal that browses the local filesystem so a
+/// file can be chosen for upload. It opens in the download directory and walks
+/// down into folders or picks a file. The directory is read on the UI thread —
+/// a local `read_dir` is fast, and the picker is only open while it is being
+/// used.
+#[derive(Debug)]
+pub struct FilePicker {
+    /// The directory being browsed.
+    pub dir: PathBuf,
+    /// The directory's entries: `..` first (when not at the filesystem root),
+    /// then folders, then files, each in alphabetical order.
+    pub entries: Vec<FileEntry>,
+    /// Index into `entries`.
+    pub cursor: usize,
+    /// A failure to read the directory, shown in place of the list.
+    pub error: Option<String>,
 }
 
 pub struct App {
@@ -570,6 +655,16 @@ pub struct App {
     /// put it back when the pick is abandoned.
     theme_picker_original: Theme,
 
+    /// The open file picker (`u`), `None` while it is closed. It is modal over
+    /// everything but the error overlay: it browses the local filesystem so a
+    /// file can be chosen for upload into the folder whose assets are shown.
+    file_picker: Option<FilePicker>,
+    /// The last download request, so `r` can retry it: `(asset uuid, name,
+    /// dest)`.
+    last_download: Option<(String, String, PathBuf)>,
+    /// The last upload request, so `r` can retry it: `(file path, folder uuid)`.
+    last_upload: Option<(PathBuf, Uuid)>,
+
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
     page_size: usize,
@@ -650,6 +745,9 @@ impl App {
             theme_picker_open: false,
             theme_picker_cursor: 0,
             theme_picker_original: Theme::default(),
+            file_picker: None,
+            last_download: None,
+            last_upload: None,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -902,6 +1000,16 @@ impl App {
         self.theme_picker_cursor
     }
 
+    /// The open file picker (`u`), if any.
+    pub fn file_picker(&self) -> Option<&FilePicker> {
+        self.file_picker.as_ref()
+    }
+
+    /// True while the file picker is open.
+    pub fn file_picker_open(&self) -> bool {
+        self.file_picker.is_some()
+    }
+
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -1044,6 +1152,13 @@ impl App {
             return false;
         }
 
+        // The file picker is modal over everything but the error overlay: it
+        // browses the local filesystem and takes every key except the ones that
+        // act on it. Navigation underneath stays frozen until it is dismissed.
+        if self.file_picker.is_some() {
+            return self.handle_file_picker_key(key, cmd_tx);
+        }
+
         // The environment picker is modal over everything but the error
         // overlay: it walks environment → tenant and takes every key except
         // the ones that act on it. Navigation underneath stays frozen until
@@ -1166,6 +1281,19 @@ impl App {
                 self.open_geo_input();
                 return false;
             }
+            // `o` downloads the selected asset to the download directory — the
+            // same asset context as `d`/`m`, from the folder grid or the open
+            // search results window.
+            KeyCode::Char('o') => {
+                self.start_download(cmd_tx);
+                return false;
+            }
+            // `u` opens the file picker: choose a local file to upload into the
+            // folder whose assets are shown in the grid.
+            KeyCode::Char('u') => {
+                self.open_file_picker();
+                return false;
+            }
             // `?` opens the help pane: every key in the app, grouped by where
             // it works.
             KeyCode::Char('?') => {
@@ -1218,6 +1346,29 @@ impl App {
                     let name = name.clone();
                     let threshold = *threshold;
                     self.run_geometric(asset_uuid, name, threshold, cmd_tx);
+                }
+            }
+            Some(ErrorOperation::Downloading) => {
+                // The failed download runs again, asset and destination and all.
+                if let Some((uuid, name, dest)) = self.last_download.clone() {
+                    self.status = format!("Downloading {name}...");
+                    self.request_label = "Downloading".to_string();
+                    let _ = cmd_tx.send(ApiCommand::DownloadAsset { uuid, name, dest });
+                }
+            }
+            Some(ErrorOperation::Uploading) => {
+                // The failed upload runs again, file and folder and all.
+                if let Some((file_path, folder_uuid)) = self.last_upload.clone() {
+                    let file_name = file_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.status = format!("Uploading {file_name}...");
+                    self.request_label = "Uploading".to_string();
+                    let _ = cmd_tx.send(ApiCommand::UploadAsset {
+                        file_path,
+                        folder_uuid,
+                    });
                 }
             }
             Some(op) if op.is_startup() => {
@@ -1642,6 +1793,305 @@ impl App {
         }
     }
 
+    // ----- file picker (upload) and transfers (download / upload) -----
+
+    /// Open the file picker (`u`): browse the local filesystem to choose a file
+    /// to upload into the folder whose assets are shown in the grid. Uploads go
+    /// into a folder, and the tenant root is not a folder the picker can name,
+    /// so a folder must be open first — the status line says so otherwise.
+    fn open_file_picker(&mut self) {
+        if !matches!(self.assets_folder, Some(Some(_))) {
+            self.status =
+                "Open a folder first — uploads go into the folder shown in the grid.".to_string();
+            return;
+        }
+        self.open_file_picker_in(crate::theme::load_download_dir());
+    }
+
+    /// Open the file picker browsing `dir`, reading its entries. A directory
+    /// that cannot be read is shown as a failure in place of the list.
+    fn open_file_picker_in(&mut self, dir: PathBuf) {
+        let (entries, error) = match self.read_dir_entries(&dir) {
+            Ok(entries) => (entries, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        self.file_picker = Some(FilePicker {
+            dir,
+            entries,
+            cursor: 0,
+            error,
+        });
+    }
+
+    /// Fold a key into the open file picker. It quits on q/Ctrl-c, cancels on
+    /// Esc, and otherwise walks the directory: j/k or the arrows move, PgUp/PgDn
+    /// page, g/G jump to the top/bottom, h/←/Backspace go up, and Enter opens a
+    /// folder or uploads the file under the cursor. While the directory could
+    /// not be read, only the quit and cancel keys act.
+    fn handle_file_picker_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) -> bool {
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Esc => {
+                self.file_picker = None;
+                return false;
+            }
+            _ => {}
+        }
+        // While the directory could not be read there is no list to walk.
+        if self
+            .file_picker
+            .as_ref()
+            .is_some_and(|picker| picker.error.is_some())
+        {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.file_picker_move(1),
+            KeyCode::Char('k') | KeyCode::Up => self.file_picker_move(-1),
+            KeyCode::PageDown => self.file_picker_page(1),
+            KeyCode::PageUp => self.file_picker_page(-1),
+            KeyCode::Char('g') => self.file_picker_goto(0),
+            KeyCode::Char('G') => self.file_picker_goto(usize::MAX),
+            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.file_picker_up(),
+            KeyCode::Enter => self.file_picker_enter(cmd_tx),
+            _ => {}
+        }
+        false
+    }
+
+    /// Move the file picker's cursor by `delta` rows, clamped to the list.
+    fn file_picker_move(&mut self, delta: isize) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        if picker.entries.is_empty() {
+            return;
+        }
+        let last = picker.entries.len() - 1;
+        picker.cursor = if delta >= 0 {
+            (picker.cursor + delta as usize).min(last)
+        } else {
+            picker.cursor.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    /// Page the file picker's cursor by one screenful (the tree pane's height)
+    /// in the direction of `delta`, clamped to the list.
+    fn file_picker_page(&mut self, delta: isize) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        if picker.entries.is_empty() {
+            return;
+        }
+        let last = picker.entries.len() - 1;
+        let step = self.page_size.max(1);
+        picker.cursor = if delta >= 0 {
+            (picker.cursor + step).min(last)
+        } else {
+            picker.cursor.saturating_sub(step)
+        };
+    }
+
+    /// Jump the file picker's cursor to `index`, clamped to the list.
+    /// `usize::MAX` is the last row (the `G` key).
+    fn file_picker_goto(&mut self, index: usize) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        if picker.entries.is_empty() {
+            return;
+        }
+        picker.cursor = index.min(picker.entries.len() - 1);
+    }
+
+    /// Go up one level in the file picker. The cursor lands on the directory it
+    /// came from, when that is in the listing, so the walk back up is visible.
+    fn file_picker_up(&mut self) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let Some(parent) = picker.dir.parent() else {
+            return;
+        };
+        if parent == picker.dir {
+            // Already at the filesystem root: there is no level above.
+            return;
+        }
+        let came_from = picker
+            .dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let dir = parent.to_path_buf();
+        // The borrow of the picker ends here; read the parent and replace it.
+        let (entries, cursor, error) = match self.read_dir_entries(&dir) {
+            Ok(entries) => {
+                let cursor = came_from
+                    .as_ref()
+                    .and_then(|name| {
+                        entries.iter().position(|entry| {
+                            entry.is_dir && !entry.is_parent && entry.name == *name
+                        })
+                    })
+                    .unwrap_or(0);
+                (entries, cursor, None)
+            }
+            Err(error) => (Vec::new(), 0, Some(error)),
+        };
+        self.file_picker = Some(FilePicker {
+            dir,
+            entries,
+            cursor,
+            error,
+        });
+    }
+
+    /// Enter acts on the row under the cursor: `..` goes up, a folder is opened,
+    /// and a file is uploaded.
+    fn file_picker_enter(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let Some(entry) = self
+            .file_picker
+            .as_ref()
+            .and_then(|picker| picker.entries.get(picker.cursor))
+            .cloned()
+        else {
+            return;
+        };
+        if entry.is_parent {
+            self.file_picker_up();
+            return;
+        }
+        let Some(dir) = self.file_picker.as_ref().map(|picker| picker.dir.clone()) else {
+            return;
+        };
+        let path = dir.join(&entry.name);
+        if entry.is_dir {
+            self.open_file_picker_in(path);
+        } else {
+            self.submit_upload(path, cmd_tx);
+        }
+    }
+
+    /// Upload `file_path` into the folder whose assets are shown. A file whose
+    /// name is already an asset in that folder is refused — the TUI does not
+    /// replace existing assets — and the picker stays open so another file can
+    /// be chosen. The request is remembered so `r` can retry it.
+    fn submit_upload(&mut self, file_path: PathBuf, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let Some(Some(folder_uuid)) = self.assets_folder else {
+            // The picker only opens with a folder open; refuse rather than guess
+            // if that has somehow changed.
+            self.file_picker = None;
+            self.status =
+                "Open a folder first — uploads go into the folder shown in the grid.".to_string();
+            return;
+        };
+        let file_name = file_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if self.assets.iter().any(|asset| asset.name == file_name) {
+            // Refuse to replace an existing asset: keep the picker open.
+            self.status = format!("An asset named {file_name} already exists in this folder.");
+            return;
+        }
+        self.last_upload = Some((file_path.clone(), folder_uuid));
+        self.file_picker = None;
+        self.status = format!("Uploading {file_name}...");
+        self.request_in_flight = true;
+        self.request_label = "Uploading".to_string();
+        let _ = cmd_tx.send(ApiCommand::UploadAsset {
+            file_path,
+            folder_uuid,
+        });
+    }
+
+    /// Download the selected asset — the row under the cursor in the open search
+    /// results window, else the asset under the cursor in the folder grid (the
+    /// same context as `d`/`m`) — to the download directory under a name that
+    /// does not overwrite an existing file. The request is remembered so `r` can
+    /// retry it.
+    fn start_download(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let selected = if self.search_results {
+            self.search_rows
+                .get(self.search_cursor)
+                .map(|row| (row.uuid.as_str(), row.name.as_str()))
+        } else {
+            self.assets
+                .get(self.asset_cursor)
+                .map(|row| (row.uuid.as_str(), row.name.as_str()))
+        };
+        let Some((uuid, name)) = selected else {
+            self.status = self.no_asset_status();
+            return;
+        };
+        let uuid = uuid.to_string();
+        let name = name.to_string();
+        let dest = unique_dest(&crate::theme::load_download_dir(), &name);
+        self.last_download = Some((uuid.clone(), name.clone(), dest.clone()));
+        self.status = format!("Downloading {name}...");
+        self.request_in_flight = true;
+        self.request_label = "Downloading".to_string();
+        let _ = cmd_tx.send(ApiCommand::DownloadAsset { uuid, name, dest });
+    }
+
+    /// Read `dir` into the picker's entries: `..` first (when not at the
+    /// filesystem root), then folders, then files, each alphabetically. A
+    /// directory that cannot be read is an error message, shown in place of the
+    /// list.
+    fn read_dir_entries(&self, dir: &Path) -> Result<Vec<FileEntry>, String> {
+        let mut entries = Vec::new();
+        if let Some(parent) = dir.parent()
+            && parent != dir
+        {
+            entries.push(FileEntry {
+                name: "..".to_string(),
+                is_dir: true,
+                is_parent: true,
+            });
+        }
+        let read =
+            std::fs::read_dir(dir).map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+        let mut folders: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        for entry in read {
+            let entry = entry.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                folders.push(name);
+            } else {
+                files.push(name);
+            }
+        }
+        folders.sort_by_key(|a| a.to_lowercase());
+        files.sort_by_key(|a| a.to_lowercase());
+        entries.extend(folders.into_iter().map(|name| FileEntry {
+            name,
+            is_dir: true,
+            is_parent: false,
+        }));
+        entries.extend(files.into_iter().map(|name| FileEntry {
+            name,
+            is_dir: false,
+            is_parent: false,
+        }));
+        Ok(entries)
+    }
+
     /// Fold a key into the dialog opened from the picker's environment stage:
     /// the add wizard (`a`) or the delete confirmation (`d`). Ctrl-c quits from
     /// either. The wizard walks its fields (every key types, Enter validates
@@ -1983,6 +2433,11 @@ impl App {
             KeyCode::Char('m') => {
                 self.open_geo_input();
             }
+            // `o` downloads the match under the cursor — the same asset context
+            // as `d`/`m`.
+            KeyCode::Char('o') => {
+                self.start_download(cmd_tx);
+            }
             // `?` opens the help pane on top of the window.
             KeyCode::Char('?') => {
                 self.help_open = true;
@@ -2099,7 +2554,10 @@ impl App {
 
     // ----- message handling -----
 
-    pub fn handle_msg(&mut self, msg: UiMsg) {
+    /// Fold an API result into the state. Returns a follow-up command to send
+    /// (an upload refreshes the folder it landed in), or `None` when the result
+    /// needs no follow-up.
+    pub fn handle_msg(&mut self, msg: UiMsg) -> Option<ApiCommand> {
         match msg {
             UiMsg::InitOk { tenant_name, env } => {
                 self.tenant_name = Some(tenant_name);
@@ -2273,7 +2731,46 @@ impl App {
                     self.status = format!("Removed environment {name}.");
                 }
             }
+            UiMsg::Downloaded { name, dest, bytes } => {
+                self.request_in_flight = false;
+                // A download failure is cleared by a download that arrives.
+                if matches!(
+                    self.error.as_ref().map(|e| e.operation),
+                    Some(ErrorOperation::Downloading)
+                ) {
+                    self.error = None;
+                    self.error_overlay = false;
+                }
+                self.status = format!(
+                    "Downloaded {} ({}) to {}",
+                    name,
+                    format_bytes(bytes),
+                    dest.display()
+                );
+            }
+            UiMsg::Uploaded {
+                folder,
+                name,
+                asset_path,
+            } => {
+                // Discard a result that no longer matches the open folder.
+                if self.assets_folder == Some(folder) {
+                    self.request_in_flight = false;
+                    // An upload failure is cleared by an upload that arrives.
+                    if matches!(
+                        self.error.as_ref().map(|e| e.operation),
+                        Some(ErrorOperation::Uploading)
+                    ) {
+                        self.error = None;
+                        self.error_overlay = false;
+                    }
+                    self.status = format!("Uploaded {name} to {asset_path}");
+                    // Refresh this folder's listing so the new asset appears.
+                    return Some(ApiCommand::ListAssets(folder));
+                }
+            }
         }
+        None
     }
 
     // ----- internals -----
@@ -2322,6 +2819,9 @@ impl App {
         self.geo_reference = None;
         self.detail = None;
         self.help_open = false;
+        self.file_picker = None;
+        self.last_download = None;
+        self.last_upload = None;
     }
 
     /// Order `assets` by the current sort column. Ties fall back to the name so
@@ -4573,6 +5073,425 @@ environments:
 
             assert!(quit);
             assert!(app.should_quit);
+        });
+    }
+
+    // ----- upload / download (v0.3.0) -----
+
+    /// A fixture directory with known contents for the file picker and download
+    /// tests: one subfolder (`inner`) and two files (`alpha.stl`, `beta.stl`).
+    /// The picker lists `..`, then `inner`, then `alpha.stl`, then `beta.stl`
+    /// (folders before files, each alphabetically). Returns the directory's
+    /// path; the caller is responsible for removing it.
+    fn upload_fixture() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pcli2-tui-upload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("inner")).expect("create the subfolder");
+        std::fs::write(dir.join("beta.stl"), b"beta").expect("write beta.stl");
+        std::fs::write(dir.join("alpha.stl"), b"alpha").expect("write alpha.stl");
+        dir
+    }
+
+    /// Runs `body` with the TUI's download directory pointed at a fresh
+    /// [`upload_fixture`], so the file picker and the download destination are
+    /// both hermetic. The fixture is removed afterwards.
+    fn with_upload_env(body: impl FnOnce(PathBuf)) {
+        let dir = upload_fixture();
+        with_temp_tui_config(|| {
+            // Point the TUI's download directory at the fixture.
+            let config_dir = std::env::var("PCLI2_TUI_CONFIG_DIR").expect("the config dir");
+            std::fs::write(
+                std::path::Path::new(&config_dir).join("config.yml"),
+                format!("download_dir: {}\n", dir.display()),
+            )
+            .expect("write the TUI config");
+            body(dir.clone());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dest_returns_the_name_when_it_is_free() {
+        let dir = upload_fixture();
+        // Nothing in the fixture is named `widget.stl`, so it is the free name.
+        let dest = unique_dest(&dir, "widget.stl");
+        assert_eq!(dest, dir.join("widget.stl"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dest_numbers_a_taken_name() {
+        let dir = upload_fixture();
+        // `alpha.stl` exists, so the next free name is `alpha (1).stl`.
+        let dest = unique_dest(&dir, "alpha.stl");
+        assert_eq!(dest, dir.join("alpha (1).stl"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dest_inserts_the_number_before_the_extension() {
+        let dir = upload_fixture();
+        // `alpha.stl` and `alpha (1).stl` are both taken, so the next is
+        // `alpha (2).stl` — the number goes before the extension, not after it.
+        std::fs::write(dir.join("alpha (1).stl"), b"x").expect("write alpha (1).stl");
+        let dest = unique_dest(&dir, "alpha.stl");
+        assert_eq!(dest, dir.join("alpha (2).stl"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dest_treats_an_in_flight_part_file_as_taken() {
+        let dir = upload_fixture();
+        // PCLI2 streams a download into `<name>.part` and renames it into place
+        // only once it has arrived whole, so a transfer in flight holds the name
+        // too: `beta.stl.part` makes `beta.stl` taken.
+        std::fs::write(dir.join("beta.stl.part"), b"partial").expect("write the part file");
+        let dest = unique_dest(&dir, "beta.stl");
+        assert_eq!(dest, dir.join("beta (1).stl"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dest_handles_a_name_without_an_extension() {
+        let dir = upload_fixture();
+        // A name with no dot is numbered as a whole: `inner` is a folder, so it
+        // is taken, and the next free name is `inner (1)`.
+        let dest = unique_dest(&dir, "inner");
+        assert_eq!(dest, dir.join("inner (1)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_file_picker_opens_with_u_when_a_folder_is_open() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+
+            assert!(app.file_picker_open());
+            let picker = app.file_picker().expect("the picker");
+            assert_eq!(picker.dir, dir);
+            assert!(picker.error.is_none());
+        });
+    }
+
+    #[test]
+    fn the_file_picker_is_refused_without_an_open_folder() {
+        with_upload_env(|_dir| {
+            let mut app = App::new();
+            // No folder open: `assets_folder` is `None`.
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+
+            // The picker does not open; the status line says why.
+            assert!(!app.file_picker_open());
+            assert!(app.status().contains("Open a folder first"));
+        });
+    }
+
+    #[test]
+    fn the_file_picker_lists_folders_then_files() {
+        with_upload_env(|_dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+
+            let picker = app.file_picker().expect("the picker");
+            let names: Vec<&str> = picker.entries.iter().map(|e| e.name.as_str()).collect();
+            // `..` first (the fixture has a parent), then the folder, then the
+            // files, each alphabetically.
+            assert_eq!(names, vec!["..", "inner", "alpha.stl", "beta.stl"]);
+        });
+    }
+
+    #[test]
+    fn the_file_picker_walks_down_into_a_folder_and_back_up() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+            // Move to the folder (`..` is row 0, `inner` is row 1).
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+            // Descend into it.
+            app.handle_key(key(KeyCode::Enter), &tx);
+            let picker = app.file_picker().expect("the picker");
+            assert_eq!(picker.dir, dir.join("inner"));
+            // Go back up: the cursor lands on the folder it came from.
+            app.handle_key(key(KeyCode::Char('h')), &tx);
+            let picker = app.file_picker().expect("the picker");
+            assert_eq!(picker.dir, dir);
+            assert_eq!(
+                picker.entries.get(picker.cursor).map(|e| e.name.as_str()),
+                Some("inner")
+            );
+        });
+    }
+
+    #[test]
+    fn enter_on_a_file_uploads_it() {
+        with_upload_env(|dir| {
+            let folder = Uuid::new_v4();
+            let mut app = App::new();
+            app.assets_folder = Some(Some(folder));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+            // Move to the first file: `..` (0), `inner` (1), `alpha.stl` (2).
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            // The picker closes and an upload is queued for the file's folder.
+            assert!(!app.file_picker_open());
+            assert!(app.request_in_flight());
+            match rx.try_recv() {
+                Ok(ApiCommand::UploadAsset {
+                    file_path,
+                    folder_uuid,
+                }) => {
+                    assert_eq!(file_path, dir.join("alpha.stl"));
+                    assert_eq!(folder_uuid, folder);
+                }
+                other => panic!("expected UploadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn an_upload_collision_keeps_the_picker_open() {
+        with_upload_env(|_dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            // An asset with the same name as the file under the cursor.
+            app.assets = vec![asset("alpha.stl")];
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+            // Move to `alpha.stl` (row 2) and try to upload it.
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+            app.handle_key(key(KeyCode::Char('j')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            // The TUI never replaces an existing asset: the picker stays open
+            // and the status names the collision.
+            assert!(app.file_picker_open());
+            assert!(app.status().contains("already exists"));
+        });
+    }
+
+    #[test]
+    fn esc_cancels_the_file_picker() {
+        with_upload_env(|_dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('u')), &tx);
+            assert!(app.file_picker_open());
+            app.handle_key(key(KeyCode::Esc), &tx);
+            assert!(!app.file_picker_open());
+        });
+    }
+
+    #[test]
+    fn o_downloads_the_selected_asset() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            app.assets = vec![asset("widget.stl")];
+            app.asset_cursor = 0;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('o')), &tx);
+
+            assert!(app.request_in_flight());
+            match rx.try_recv() {
+                Ok(ApiCommand::DownloadAsset { name, dest, .. }) => {
+                    assert_eq!(name, "widget.stl");
+                    // The destination is in the download directory, under the
+                    // asset's name (which is free in the fixture).
+                    assert_eq!(dest, dir.join("widget.stl"));
+                }
+                other => panic!("expected DownloadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn the_download_destination_is_unique() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            // An asset whose name matches a file already in the download
+            // directory, so the destination is numbered.
+            app.assets = vec![asset("alpha.stl")];
+            app.asset_cursor = 0;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('o')), &tx);
+
+            match rx.try_recv() {
+                Ok(ApiCommand::DownloadAsset { name, dest, .. }) => {
+                    assert_eq!(name, "alpha.stl");
+                    assert_eq!(dest, dir.join("alpha (1).stl"));
+                }
+                other => panic!("expected DownloadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn o_downloads_from_the_search_window() {
+        with_upload_env(|_dir| {
+            let mut app = App::new();
+            app.assets_folder = Some(Some(Uuid::new_v4()));
+            // The search results window is open, so `o` acts on its cursor.
+            app.search_results = true;
+            app.search_rows = vec![search_row("gadget.stl")];
+            app.search_cursor = 0;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('o')), &tx);
+
+            match rx.try_recv() {
+                Ok(ApiCommand::DownloadAsset { name, .. }) => {
+                    assert_eq!(name, "gadget.stl");
+                }
+                other => panic!("expected DownloadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn r_retries_a_failed_download() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            // A download failed; remember it, then retry.
+            let dest = dir.join("widget.stl");
+            app.last_download = Some(("uuid".to_string(), "widget.stl".to_string(), dest.clone()));
+            app.handle_msg(UiMsg::Error {
+                operation: ErrorOperation::Downloading,
+                message: "down".to_string(),
+            });
+            app.handle_key(key(KeyCode::Char('r')), &tx);
+
+            match rx.try_recv() {
+                Ok(ApiCommand::DownloadAsset {
+                    uuid,
+                    name,
+                    dest: d,
+                }) => {
+                    assert_eq!(uuid, "uuid");
+                    assert_eq!(name, "widget.stl");
+                    assert_eq!(d, dest);
+                }
+                other => panic!("expected DownloadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn r_retries_a_failed_upload() {
+        with_upload_env(|dir| {
+            let folder = Uuid::new_v4();
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            // An upload failed; remember it, then retry.
+            let file = dir.join("alpha.stl");
+            app.last_upload = Some((file.clone(), folder));
+            app.handle_msg(UiMsg::Error {
+                operation: ErrorOperation::Uploading,
+                message: "down".to_string(),
+            });
+            app.handle_key(key(KeyCode::Char('r')), &tx);
+
+            match rx.try_recv() {
+                Ok(ApiCommand::UploadAsset {
+                    file_path,
+                    folder_uuid,
+                }) => {
+                    assert_eq!(file_path, file);
+                    assert_eq!(folder_uuid, folder);
+                }
+                other => panic!("expected UploadAsset, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_download_that_arrives_reports_it() {
+        with_upload_env(|dir| {
+            let mut app = App::new();
+
+            app.request_in_flight = true;
+            let dest = dir.join("widget.stl");
+            let follow_up = app.handle_msg(UiMsg::Downloaded {
+                name: "widget.stl".to_string(),
+                dest: dest.clone(),
+                bytes: 1024,
+            });
+
+            // The spinner stops, no follow-up is needed, and the status names
+            // the asset, its size, and where it landed.
+            assert!(!app.request_in_flight());
+            assert!(follow_up.is_none());
+            assert!(app.status().contains("widget.stl"));
+            assert!(app.status().contains("1.0 KB"));
+            assert!(app.status().contains(&dest.display().to_string()));
+        });
+    }
+
+    #[test]
+    fn an_upload_that_arrives_refreshes_the_folder() {
+        with_upload_env(|_dir| {
+            let folder = Uuid::new_v4();
+            let mut app = App::new();
+            app.assets_folder = Some(Some(folder));
+
+            app.request_in_flight = true;
+            let follow_up = app.handle_msg(UiMsg::Uploaded {
+                folder: Some(folder),
+                name: "alpha.stl".to_string(),
+                asset_path: "/alpha.stl".to_string(),
+            });
+
+            // The spinner stops and the folder's listing is refreshed so the
+            // new asset appears.
+            assert!(!app.request_in_flight());
+            match follow_up {
+                Some(ApiCommand::ListAssets(f)) => assert_eq!(f, Some(folder)),
+                other => panic!("expected ListAssets, got {other:?}"),
+            }
+            assert!(app.status().contains("alpha.stl"));
+        });
+    }
+
+    #[test]
+    fn an_upload_result_for_another_folder_is_discarded() {
+        with_upload_env(|_dir| {
+            let folder = Uuid::new_v4();
+            let mut app = App::new();
+            app.assets_folder = Some(Some(folder));
+
+            // The result echoes a different folder, so it no longer matches the
+            // one open: it is discarded and no refresh is requested.
+            let follow_up = app.handle_msg(UiMsg::Uploaded {
+                folder: Some(Uuid::new_v4()),
+                name: "alpha.stl".to_string(),
+                asset_path: "/alpha.stl".to_string(),
+            });
+
+            assert!(follow_up.is_none());
+            assert!(app.request_in_flight());
         });
     }
 }

@@ -107,9 +107,13 @@ fn event_loop(
 
         terminal.draw(|frame| ui::render(frame, app, &mut ui_state))?;
 
-        // Fold in any API results that arrived since the last frame.
+        // Fold in any API results that arrived since the last frame. A result
+        // can ask for a follow-up command (an upload refreshes the folder it
+        // landed in); send it straight back to the worker.
         while let Ok(msg) = result_rx.try_recv() {
-            app.handle_msg(msg);
+            if let Some(cmd) = app.handle_msg(msg) {
+                let _ = cmd_tx.send(cmd);
+            }
         }
 
         if app.should_quit {

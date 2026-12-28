@@ -9,6 +9,7 @@
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
+use pcli2::actions::utils::{asset_path_for, canonical_folder_path};
 use pcli2::configuration::{Configuration, EnvironmentConfig};
 use pcli2::folder_cache::FolderCache;
 use pcli2::folder_hierarchy::FolderHierarchy;
@@ -60,6 +61,23 @@ pub enum ApiCommand {
     /// Remove an environment from the configuration file. PCLI2 clears the
     /// active environment when the removed one was it.
     RemoveEnvironment(String),
+    /// Download the asset `uuid` to `dest`. `name` is the asset's name, passed
+    /// along so the worker can name the thing it downloads in error messages.
+    /// The worker streams the file to disk (PCLI2's own download), so a large
+    /// model is never held in memory.
+    DownloadAsset {
+        uuid: String,
+        name: String,
+        dest: std::path::PathBuf,
+    },
+    /// Upload `file_path` into the folder `folder_uuid`. The worker resolves the
+    /// folder's canonical path with PCLI2's own helper (the same one the CLI's
+    /// create command uses) and builds the asset path from it, so the asset
+    /// lands exactly where the CLI would have put it.
+    UploadAsset {
+        file_path: std::path::PathBuf,
+        folder_uuid: Uuid,
+    },
 }
 
 /// What failed. The UI uses this to name the failure ("Listing assets
@@ -84,6 +102,10 @@ pub enum ErrorOperation {
     AddingEnvironment,
     /// Removing an environment from the configuration failed.
     RemovingEnvironment,
+    /// Downloading an asset's file failed.
+    Downloading,
+    /// Uploading a file as a new asset failed.
+    Uploading,
 }
 
 impl ErrorOperation {
@@ -99,6 +121,8 @@ impl ErrorOperation {
             ErrorOperation::Switching => "Switching",
             ErrorOperation::AddingEnvironment => "Adding environment",
             ErrorOperation::RemovingEnvironment => "Removing environment",
+            ErrorOperation::Downloading => "Downloading",
+            ErrorOperation::Uploading => "Uploading",
         }
     }
 
@@ -172,6 +196,21 @@ pub enum UiMsg {
     /// the worker also clears the remembered tenant) and asks for a reconnect.
     /// The UI refreshes the picker's list either way.
     EnvironmentRemoved { name: String, was_active: bool },
+    /// An asset was downloaded to `dest`. `name` is the asset's name and
+    /// `bytes` the size written, so the status line can name both.
+    Downloaded {
+        name: String,
+        dest: std::path::PathBuf,
+        bytes: u64,
+    },
+    /// A file was uploaded as a new asset. `folder` echoes the request so the
+    /// UI can discard a result that no longer matches the open folder; `name`
+    /// and `asset_path` name what landed and where.
+    Uploaded {
+        folder: Option<Uuid>,
+        name: String,
+        asset_path: String,
+    },
 }
 
 /// Everything the command loop needs after a successful startup.
@@ -579,6 +618,79 @@ async fn command_loop(
                         let _ = result_tx.send(UiMsg::Error {
                             operation: ErrorOperation::RemovingEnvironment,
                             message,
+                        });
+                    }
+                }
+            }
+            ApiCommand::DownloadAsset { uuid, name, dest } => {
+                // PCLI2's own download: it streams the file to disk through a
+                // temporary file and renames it into place only once it has
+                // arrived whole, so a large model is never held in memory and
+                // an interrupted transfer never leaves a truncated file under
+                // the final name.
+                let tenant_id = tenant_uuid.to_string();
+                match client
+                    .download_asset_to_file(&tenant_id, &uuid, Some(name.as_str()), &dest)
+                    .await
+                {
+                    Ok(bytes) => {
+                        let _ = result_tx.send(UiMsg::Downloaded { name, dest, bytes });
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::Downloading,
+                            message: format!("Could not download {name}: {e}"),
+                        });
+                    }
+                }
+            }
+            ApiCommand::UploadAsset {
+                file_path,
+                folder_uuid,
+            } => {
+                // The folder's canonical path, resolved with the same helper
+                // the CLI's create command uses — so the asset lands exactly
+                // where the CLI would have put it. The folder tree is already
+                // cached, so this reads the cache rather than refetching. A
+                // folder with no unique path is refused here, before anything
+                // is uploaded, rather than guessed at.
+                let folder_path =
+                    match canonical_folder_path(&mut client, &tenant_uuid, &folder_uuid).await {
+                        Ok(path) => path,
+                        Err(e) => {
+                            let _ = result_tx.send(UiMsg::Error {
+                                operation: ErrorOperation::Uploading,
+                                message: format!(
+                                    "Could not resolve the folder to upload into: {e}"
+                                ),
+                            });
+                            continue;
+                        }
+                    };
+                let Some(file_name) = file_path.file_name() else {
+                    let _ = result_tx.send(UiMsg::Error {
+                        operation: ErrorOperation::Uploading,
+                        message: "The file to upload has no name.".to_string(),
+                    });
+                    continue;
+                };
+                let file_name = file_name.to_string_lossy().into_owned();
+                let asset_path = asset_path_for(&folder_path, &file_name);
+                match client
+                    .create_asset(&tenant_uuid, &file_path, &asset_path, &folder_uuid)
+                    .await
+                {
+                    Ok(asset) => {
+                        let _ = result_tx.send(UiMsg::Uploaded {
+                            folder: Some(folder_uuid),
+                            name: asset.name().to_string(),
+                            asset_path,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::Uploading,
+                            message: format!("Could not upload {file_name}: {e}"),
                         });
                     }
                 }

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- Upload / download from the TUI. `o` streams the selected asset — from the
+  folder grid or the open search results window, the same asset context as
+  `d`/`m` — to the download directory. PCLI2 writes it atomically (a `.part`
+  file renamed into place only once it has arrived whole), so a large model is
+  never held in memory and a failed transfer leaves no half-written file. A
+  download never overwrites a file already in the download directory — or one a
+  transfer in flight is writing — so the name is numbered (`model (1).step`,
+  `model (2).step`, …) instead.
+- `u` opens a file picker that browses the local filesystem; Enter on a file
+  uploads it into the folder whose assets are shown in the grid. The worker
+  resolves the folder's path with PCLI2's own helper — the same one the CLI's
+  create command uses — so the asset lands exactly where the `pcli2` command-line
+  tool would have put it. A folder must be open first (the tenant root is not a
+  folder the picker can name), and an upload whose name is already an asset in
+  that folder is refused with the picker still open: the TUI never replaces or
+  deletes existing assets. A successful upload refreshes the folder's listing so
+  the new asset appears.
+- The download directory is the TUI's own setting — `download_dir` in its config
+  file — defaulting to the platform's download directory. A leading `~` is
+  expanded, and an unset or empty value falls back to the platform's directory.
+- Downloads and uploads are retryable: a failure opens the error overlay and `r`
+  re-sends the last failed transfer, asset and destination and all.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
