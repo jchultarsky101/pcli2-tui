@@ -90,6 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   geometric one adds Similarity. Each run starts in the API's own order
   (relevance for a text search, similarity for a geometric one) — the sort is
   a view of the results on screen, not a standing preference.
+- Help pane: `?` opens a floating panel listing every key in the app, grouped
+  by where it works — global, folder tree, asset grid, search results, the
+  input boxes, the details popup, the error overlay, and the mouse. It is
+  modal over everything but the error overlay: `?` or Esc closes it, q quits,
+  and it opens from the details popup and the search results window too. In
+  the input boxes `?` types itself, like every other key.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

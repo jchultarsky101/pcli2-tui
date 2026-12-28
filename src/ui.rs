@@ -54,6 +54,9 @@ const SIMILARITY_WIDTH: u16 = 12;
 /// needed. The grid still scrolls horizontally when the window is too narrow
 /// (the Name column stays frozen, as in the folder grid).
 const MAX_PATH_WIDTH: u16 = 80;
+/// The help pane's section column: the longest section name ("Search results")
+/// plus the space that separates it from the keys.
+const HELP_SECTION_WIDTH: usize = 14;
 
 /// The activity spinner: ten braille-dot frames, cycled while an API request is
 /// in flight. The event loop advances [`crate::app::App::spinner_frame`] on
@@ -100,11 +103,14 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
 
     // The overlays are drawn last, on top of everything: they are modal. The
     // error overlay wins over the rest (a failed search opens it on top of
-    // the results window); the details popup can be opened from either the
-    // folder view or the results window, so it floats over both; the two
-    // search windows are exclusive.
+    // the results window); the help pane floats over whatever asked for it;
+    // the details popup can be opened from either the folder view or the
+    // results window, so it floats over both; the two search windows are
+    // exclusive.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
+    } else if app.help_open() {
+        render_help(frame, frame.area());
     } else if app.detail_open() {
         render_detail_popup(frame, app, frame.area());
     } else if app.geo_input_open() {
@@ -499,6 +505,99 @@ fn render_geo_input(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), input);
 }
 
+/// The help pane: every key in the app, grouped by where it works, in a
+/// centred panel. It opens on `?` and floats over whatever asked for it; it
+/// is modal — `?` or Esc closes it, q quits. Each section is one line, so the
+/// whole reference is on screen at once (it never scrolls).
+fn render_help(frame: &mut Frame, area: Rect) {
+    // (section, keys) pairs: the section wears the accent, the keys follow in
+    // the footer's language.
+    let sections: &[(&str, &str)] = &[
+        (
+            "Global",
+            "q quit · r refresh / retry · e error overlay · / search · d details · m similar · [ ] resize · ? help",
+        ),
+        (
+            "Folder tree",
+            "j/k move · PgUp/PgDn page · l/Enter open · h collapse · g/G top/bottom · Tab switch pane",
+        ),
+        (
+            "Asset grid",
+            "j/k move · ←/→ scroll · s/S sort · PgUp/PgDn page · g/G top/bottom · Tab switch pane",
+        ),
+        (
+            "Search results",
+            "j/k move · ←/→ scroll · s/S sort · PgUp/PgDn page · r again · d details · m similar · Esc close",
+        ),
+        ("Search box", "type · Enter search · Esc cancel"),
+        ("Threshold box", "type · Enter search · Esc cancel"),
+        ("Details popup", "y copy · Esc close"),
+        ("Error overlay", "Esc/e dismiss · r retry"),
+        ("Mouse", "click focus + select · wheel scroll"),
+    ];
+
+    // The panel sizes itself to the content: the longest section line sets the
+    // width (one column of padding on each side, as in the other popups),
+    // capped at the terminal. A line that still outgrows the terminal wraps,
+    // like the details popup's. The section column is [`HELP_SECTION_WIDTH`]
+    // wide plus one space, exactly as the renderer pads it.
+    let content_width = sections
+        .iter()
+        .map(|(name, keys)| name.chars().count().max(HELP_SECTION_WIDTH) + 1 + keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (content_width + 4).min(area.width.saturating_sub(2) as usize) as u16;
+    // The sections, a blank line, the closing hint, and two borders.
+    let height = (sections.len() + 4).min(area.height.saturating_sub(2) as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(" Keybindings ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // Clear the panel's area first: the panes behind it must not show
+    // through, in any state.
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = sections
+        .iter()
+        .map(|(name, keys)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{name:<HELP_SECTION_WIDTH$} "),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(*keys),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("?", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" / "),
+        Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" close · "),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
 /// The width of the search grid's Path column: the longest match's path, so
 /// full paths display, capped at [`MAX_PATH_WIDTH`] so one pathological path
 /// cannot blow the layout up. Computed once per search, so the layout is stable
@@ -814,6 +913,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
+        || app.help_open()
         || app.detail_open()
         || app.geo_input_open()
         || app.search_input_open()
@@ -922,6 +1022,7 @@ fn render_assets(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     // While a modal is open the panes fade back: it is the only bright thing
     // on screen (the app's focus-by-dimming language).
     let dimmed = app.error_overlay_open()
+        || app.help_open()
         || app.detail_open()
         || app.geo_input_open()
         || app.search_input_open()
@@ -1144,7 +1245,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
-    let hints: &[(&str, &str)] = if app.search_input_open() || app.geo_input_open() {
+    let hints: &[(&str, &str)] = if app.help_open() {
+        // The help pane closes on `?` or Esc and quits on q.
+        &[("? / Esc", "close"), ("q", "quit")]
+    } else if app.search_input_open() || app.geo_input_open() {
         // The search box and the threshold box act on the same keys.
         &[("Enter", "search"), ("Esc", "cancel")]
     } else if app.detail_open() {
@@ -1803,5 +1907,29 @@ mod tests {
         assert!(screen.contains("[ ] resize"));
         assert!(screen.contains("d details"));
         assert!(screen.contains("m similar"));
+    }
+
+    #[test]
+    fn the_help_pane_lists_every_key_group() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+
+        let screen = screen_sized(&app, 160, 24);
+        // The panel names itself and groups the keys by where they work.
+        assert!(screen.contains("Keybindings"));
+        assert!(screen.contains("Global"));
+        assert!(screen.contains("Folder tree"));
+        assert!(screen.contains("Asset grid"));
+        assert!(screen.contains("Search results"));
+        assert!(screen.contains("Mouse"));
+        // The keys that close it.
+        assert!(screen.contains("? / Esc close"));
+        // The footer line carries the help pane's hints, not the pane's (the
+        // pane's own content above does mention switching panes, so the check
+        // is on the footer line itself).
+        let footer = screen.lines().last().unwrap_or_default();
+        assert!(footer.contains("? / Esc close"));
+        assert!(!footer.contains("switch pane"));
     }
 }

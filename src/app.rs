@@ -357,6 +357,10 @@ pub struct App {
     /// be wider than the window; the Name column stays frozen, as in the
     /// folder grid).
     search_h_scroll: u16,
+    /// True while the help pane is open (`?`). It is modal over everything
+    /// but the error overlay: every key closes it or quits, nothing
+    /// underneath moves while it is open.
+    help_open: bool,
     /// True while a search request is in flight.
     search_loading: bool,
     /// True while the geometric threshold box is open (`m`). While it is open
@@ -438,6 +442,7 @@ impl App {
             search_truncated: false,
             search_cursor: 0,
             search_h_scroll: 0,
+            help_open: false,
             search_loading: false,
             geo_input: false,
             threshold_text: String::new(),
@@ -555,6 +560,11 @@ impl App {
     /// True while the geometric threshold box is open (`m`).
     pub fn geo_input_open(&self) -> bool {
         self.geo_input
+    }
+
+    /// True while the help pane is open (`?`).
+    pub fn help_open(&self) -> bool {
+        self.help_open
     }
 
     /// The threshold being typed into the box.
@@ -763,6 +773,14 @@ impl App {
             return false;
         }
 
+        // The help pane is modal over everything but the error overlay: it
+        // takes every key except the ones that act on it (`?`/Esc close,
+        // q/Ctrl-c quit). Navigation underneath stays frozen until it is
+        // dismissed.
+        if self.help_open {
+            return self.handle_help_key(key);
+        }
+
         // The details popup is modal over everything but the error overlay:
         // it takes every key except the ones that act on it (`y` copies the
         // fields, Esc closes, q/Ctrl-c quit). Navigation underneath stays
@@ -773,6 +791,9 @@ impl App {
                     self.detail = None;
                 }
                 KeyCode::Char('y') => self.copy_detail(),
+                KeyCode::Char('?') => {
+                    self.help_open = true;
+                }
                 KeyCode::Char('q') => {
                     self.should_quit = true;
                     return true;
@@ -844,6 +865,12 @@ impl App {
             // the same asset context as `d`.
             KeyCode::Char('m') => {
                 self.open_geo_input();
+                return false;
+            }
+            // `?` opens the help pane: every key in the app, grouped by where
+            // it works.
+            KeyCode::Char('?') => {
+                self.help_open = true;
                 return false;
             }
             // `[`/`]` move the divider between the two panes: `[` shrinks the
@@ -1032,6 +1059,27 @@ impl App {
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.threshold_text.push(ch);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Fold a key into the open help pane: `?` or Esc closes it, q/Ctrl-c
+    /// quit. The pane is compact enough to show every key at once, so it does
+    /// not scroll — nothing underneath moves while it is open.
+    fn handle_help_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') => {
+                self.help_open = false;
+            }
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                return true;
             }
             _ => {}
         }
@@ -1235,6 +1283,10 @@ impl App {
             // cursor: find parts similar to the selected match.
             KeyCode::Char('m') => {
                 self.open_geo_input();
+            }
+            // `?` opens the help pane on top of the window.
+            KeyCode::Char('?') => {
+                self.help_open = true;
             }
             _ => {}
         }
@@ -1542,10 +1594,11 @@ impl App {
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
-        // The error overlay, the details popup, the threshold box and the
-        // search windows are modal: the mouse is ignored while any of them is
-        // open.
+        // The error overlay, the help pane, the details popup, the threshold
+        // box and the search windows are modal: the mouse is ignored while any
+        // of them is open.
         if self.error_overlay
+            || self.help_open
             || self.detail.is_some()
             || self.geo_input
             || self.search_input
@@ -3106,5 +3159,98 @@ mod tests {
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.geo_input_open());
+    }
+
+    #[test]
+    fn the_question_mark_opens_and_closes_the_help_pane() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // `?` opens the help pane.
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(app.help_open());
+
+        // `?` closes it again.
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(!app.help_open());
+
+        // So does Esc.
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.help_open());
+
+        // q quits from it, like from every other surface.
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(app.handle_key(key(KeyCode::Char('q')), &tx));
+    }
+
+    #[test]
+    fn the_help_pane_is_modal_over_the_popups_and_windows() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+
+        // The details popup is open; `?` opens the help pane over it, and the
+        // popup stays open behind.
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        assert!(app.detail().is_some());
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(app.help_open());
+        assert!(app.detail().is_some());
+        // Closing the help pane leaves the popup where it was.
+        app.handle_key(key(KeyCode::Esc), &tx);
+        assert!(!app.help_open());
+        assert!(app.detail().is_some());
+
+        // The search results window takes `?` too.
+        app.handle_key(key(KeyCode::Esc), &tx); // close the popup
+        app.run_search("rivet".to_string(), &tx);
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(app.help_open());
+        assert!(app.search_results_open());
+    }
+
+    #[test]
+    fn the_question_mark_types_into_the_boxes_instead_of_opening_help() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // The search input box types every key, `?` included.
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(!app.help_open());
+        assert!(app.search_text().contains('?'));
+
+        // So does the threshold box.
+        app.handle_key(key(KeyCode::Esc), &tx); // cancel the search box
+        app.focus = Focus::Assets;
+        app.assets = vec![geo_asset("rivet")];
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Backspace), &tx);
+        }
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        assert!(!app.help_open());
+        assert!(app.threshold_text().contains('?'));
+    }
+
+    #[test]
+    fn mouse_is_ignored_while_the_help_pane_is_open() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('?')), &tx);
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        let ui = UiState::default();
+
+        let cursor = app.cursor();
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
+            area,
+            &ui,
+        );
+        assert_eq!(app.cursor(), cursor);
+        assert!(app.help_open());
     }
 }

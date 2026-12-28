@@ -74,6 +74,8 @@ logged in with `pcli2`, the TUI just works.
   results window, with the same `▲`/`▼` markers as the folder grid; the search
   grid's cycle adds Path and the geometric one adds Similarity. Each run
   starts in the API's own order (relevance / similarity).
+- Help pane: `?` lists every key in the app, grouped by where it works; `?` or
+  Esc closes it.
 - Resizable panes: `[`/`]` move the divider between the folder tree and the
   asset grid.
 - Processing status is colour-coded by meaning — finished green, in-flight
@@ -133,6 +135,7 @@ assets.
 | `[` / `]`      | Shrink / grow the folder tree (move the pane divider) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
+| `?`            | Open the help pane (every key, grouped by where it works) |
 | `q` / `Ctrl-c` | Quit                                    |
 
 The mouse works too: a click focuses the pane it lands in and selects that row,
