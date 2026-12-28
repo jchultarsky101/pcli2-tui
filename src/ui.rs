@@ -21,7 +21,7 @@ use ratatui::{
 };
 
 use crate::api::ErrorOperation;
-use crate::app::{App, Focus, SortColumn};
+use crate::app::{App, Focus, PickerStage, SortColumn};
 
 /// The focused pane's border and the folder you are in.
 const ACCENT: Color = Color::Cyan;
@@ -115,11 +115,14 @@ pub fn render(frame: &mut Frame, app: &App, state: &mut UiState) {
     // The popups are drawn last, on top of everything: they are modal, and
     // only one is open at a time (handle_key's priority decides which). The
     // error overlay wins over the rest (a failed search opens it on top of
-    // the results window); the help pane floats over whatever asked for it;
-    // the details popup and the threshold box float over the view that opened
-    // them — the folder grid or the search window.
+    // the results window); the environment picker floats over whatever asked
+    // for it; the help pane floats over whatever asked for it; the details
+    // popup and the threshold box float over the view that opened them — the
+    // folder grid or the search window.
     if app.error_overlay_open() {
         render_error_overlay(frame, app, frame.area());
+    } else if app.picker_open() {
+        render_picker(frame, app, frame.area());
     } else if app.help_open() {
         render_help(frame, frame.area());
     } else if app.detail_open() {
@@ -522,7 +525,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let sections: &[(&str, &str)] = &[
         (
             "Global",
-            "q quit · r refresh / retry · e error overlay · / search · d details · m similar · [ ] resize · ? help",
+            "q quit · r refresh / retry · e error overlay · E environment picker · / search · d details · m similar · [ ] resize · ? help",
         ),
         (
             "Folder tree",
@@ -538,6 +541,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ),
         ("Search box", "type · Enter search · Esc cancel"),
         ("Threshold box", "type · Enter search · Esc cancel"),
+        (
+            "Environment picker",
+            "E open · j/k move · Enter select · Esc back/close · q quit",
+        ),
         ("Details popup", "y copy · Esc close"),
         ("Error overlay", "Esc/e dismiss · r retry"),
         ("Mouse", "click focus + select · wheel scroll"),
@@ -603,6 +610,178 @@ fn render_help(frame: &mut Frame, area: Rect) {
             .wrap(Wrap { trim: false }),
         popup,
     );
+}
+
+/// The environment picker (`E`): a centred panel that walks environment →
+/// tenant. Stage one lists the configured environments; stage two the tenants
+/// of the one the cursor settled on. Enter selects, Esc goes back a stage
+/// (closing the picker from stage one). It is modal over everything but the
+/// error overlay, so it clears the panes behind it like the other popups.
+fn render_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let stage_tenants = app.picker_stage() == PickerStage::Tenants;
+    let title = if stage_tenants {
+        format!(" Select tenant — {} ", app.picker_env().unwrap_or(""))
+    } else {
+        " Select environment ".to_string()
+    };
+
+    // The body: the list, or a loading / failure note. The panel sizes itself
+    // to the content so nothing is truncated — the longest line sets the width
+    // (one column of padding on each side, as in the other popups), and the
+    // title is never narrower than the border it sits in.
+    let body = if stage_tenants {
+        tenant_lines(app)
+    } else {
+        env_lines(app)
+    };
+    let content_width = body
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let width = (content_width + 4)
+        .max(title.chars().count() + 2)
+        .min(area.width.saturating_sub(2) as usize) as u16;
+    // The body lines, a blank line, the key hints, and two borders.
+    let height = (body.len() + 3).min(area.height.saturating_sub(2) as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // Clear the panel's area first: the panes behind it must not show
+    // through, in any state.
+    frame.render_widget(Clear, popup);
+
+    let mut lines = body;
+    lines.push(Line::from(""));
+    lines.push(picker_hints(stage_tenants));
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// The environment stage's list: one line per configured environment, the
+/// cursor marked with `>` and the active one noted.
+fn env_lines(app: &App) -> Vec<Line<'_>> {
+    let envs = app.picker_envs();
+    if envs.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No environments are configured.",
+            Style::default().fg(MUTED),
+        ))];
+    }
+    envs.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let cursor = index == app.picker_env_cursor();
+            let mut name_style = Style::default();
+            if cursor {
+                name_style = name_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+            }
+            let mut spans = vec![
+                Span::styled(
+                    if cursor { "> " } else { "  " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(row.name.clone(), name_style),
+            ];
+            if row.is_active {
+                spans.push(Span::styled(" · active", Style::default().fg(MUTED)));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The tenant stage's list: a loading note, a failure note, or one line per
+/// tenant, the cursor marked with `>` and the remembered one noted.
+fn tenant_lines(app: &App) -> Vec<Line<'_>> {
+    if app.picker_tenants_loading() {
+        return vec![Line::from(Span::styled(
+            "Loading tenants…",
+            Style::default().fg(ACCENT),
+        ))];
+    }
+    if let Some(error) = app.picker_error() {
+        return vec![Line::from(Span::styled(
+            error.to_string(),
+            Style::default().fg(Color::Red),
+        ))];
+    }
+    let tenants = app.picker_tenants();
+    if tenants.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No tenants are available.",
+            Style::default().fg(MUTED),
+        ))];
+    }
+    tenants
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let cursor = index == app.picker_tenant_cursor();
+            let mut name_style = Style::default();
+            if cursor {
+                name_style = name_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+            }
+            let mut spans = vec![
+                Span::styled(
+                    if cursor { "> " } else { "  " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(row.name.clone(), name_style),
+            ];
+            // The display name, when it says something the short name does not.
+            if !row.display.is_empty() && row.display != row.name {
+                spans.push(Span::styled(
+                    format!(" ({})", row.display),
+                    Style::default().fg(MUTED),
+                ));
+            }
+            if Some(row.uuid) == app.picker_remembered_tenant() {
+                spans.push(Span::styled(" · current", Style::default().fg(MUTED)));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The picker's key hints, per stage — the footer's language, inside the panel.
+fn picker_hints(stage_tenants: bool) -> Line<'static> {
+    let (select, back) = if stage_tenants {
+        ("switch", "back")
+    } else {
+        ("select", "close")
+    };
+    Line::from(vec![
+        Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" move · "),
+        Span::styled("Enter", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" {select} · ")),
+        Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" {back} · ")),
+        Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(" quit"),
+    ])
 }
 
 /// The width of the search grid's Path column: the longest match's path, so
@@ -1252,7 +1431,24 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // a dim middot separates the pairs — the hints read at a glance instead of
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
-    let hints: &[(&str, &str)] = if app.help_open() {
+    let hints: &[(&str, &str)] = if app.picker_open() {
+        // The environment picker's own hints, per stage.
+        if app.picker_stage() == PickerStage::Tenants {
+            &[
+                ("j/k", "move"),
+                ("Enter", "switch"),
+                ("Esc", "back"),
+                ("q", "quit"),
+            ]
+        } else {
+            &[
+                ("j/k", "move"),
+                ("Enter", "select"),
+                ("Esc", "close"),
+                ("q", "quit"),
+            ]
+        }
+    } else if app.help_open() {
         // The help pane closes on `?` or Esc and quits on q.
         &[("? / Esc", "close"), ("q", "quit")]
     } else if app.search_input_open() || app.geo_input_open() {
@@ -1382,6 +1578,7 @@ mod tests {
     use super::*;
     use crate::api::UiMsg;
     use crate::app::{AssetRow, SearchRow};
+    use crate::test_support::{PICKER_CONFIG, with_temp_config};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -1946,6 +2143,7 @@ mod tests {
         assert!(screen.contains("Folder tree"));
         assert!(screen.contains("Asset grid"));
         assert!(screen.contains("Search results"));
+        assert!(screen.contains("Environment picker"));
         assert!(screen.contains("Mouse"));
         // The keys that close it.
         assert!(screen.contains("? / Esc close"));
@@ -1955,5 +2153,48 @@ mod tests {
         let footer = screen.lines().last().unwrap_or_default();
         assert!(footer.contains("? / Esc close"));
         assert!(!footer.contains("switch pane"));
+    }
+
+    // ----- the environment picker -----
+
+    #[test]
+    fn the_picker_lists_the_environments() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+
+            let screen = screen_sized(&app, 100, 24);
+            // The panel names itself and lists the configured environments, the
+            // active one noted.
+            assert!(screen.contains("Select environment"));
+            assert!(screen.contains("alpha"));
+            assert!(screen.contains("beta"));
+            assert!(screen.contains("· active"));
+            // The footer carries the picker's keys, not the pane's.
+            let footer = screen.lines().last().unwrap_or_default();
+            assert!(footer.contains("Enter select"));
+            assert!(footer.contains("Esc close"));
+        });
+    }
+
+    #[test]
+    fn the_tenant_stage_says_loading_while_the_request_runs() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            // Select the active environment (beta): the tenant stage opens with
+            // a loading note while the listing is in flight.
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            let screen = screen_sized(&app, 100, 24);
+            assert!(screen.contains("Select tenant"));
+            assert!(screen.contains("beta"));
+            assert!(screen.contains("Loading tenants"));
+            let footer = screen.lines().last().unwrap_or_default();
+            assert!(footer.contains("Enter switch"));
+            assert!(footer.contains("Esc back"));
+        });
     }
 }

@@ -76,6 +76,12 @@ logged in with `pcli2`, the TUI just works.
   results window, with the same `▲`/`▼` markers as the folder grid; the search
   grid's cycle adds Path and the geometric one adds Similarity. Each run
   starts in the API's own order (relevance / similarity).
+- Environment and tenant picker: `E` opens a modal picker that walks the
+  configured environments and then the tenants of the one you settle on, so you
+  can view, switch, and remember a choice without leaving the TUI. The active
+  environment and tenant are written back to PCLI2's config file, so the next
+  `pcli2` run — and the next TUI launch — lands on the same place. When no
+  tenant is configured, the picker opens by itself at startup.
 - Help pane: `?` lists every key in the app, grouped by where it works; `?` or
   Esc closes it.
 - Resizable panes: `[`/`]` move the divider between the folder tree and the
@@ -91,9 +97,11 @@ logged in with `pcli2`, the TUI just works.
 ## Requirements
 
 - Rust **1.88** or newer (edition 2024).
-- A configured [PCLI2](https://github.com/jchultarsky101/pcli2): an environment,
-  credentials, and an active tenant. Set these up with the `pcli2` CLI first
-  (`pcli2 auth login`, `pcli2 tenant use`).
+- A configured [PCLI2](https://github.com/jchultarsky101/pcli2): an environment
+  and credentials. Set these up with the `pcli2` CLI first (`pcli2 auth login`).
+  The TUI opens on the active tenant; if none is configured, its built-in
+  picker lets you choose one, and `E` opens the picker at any time to view or
+  switch environment and tenant.
 
 ## Installation
 
@@ -114,7 +122,10 @@ pcli2-tui
 ```
 
 The TUI opens on the active tenant's folder tree. Select a folder to list its
-assets.
+assets. If no tenant is configured yet, the environment picker opens by itself —
+settle on an environment, then a tenant, and the TUI starts browsing. Press `E`
+at any time to view or switch the environment and tenant; the choice is saved
+to PCLI2's config file, so it persists for `pcli2` and the next TUI run too.
 
 ### Keybindings
 
@@ -135,6 +146,7 @@ assets.
 | `y`            | Copy the details popup's fields to the clipboard (while it is open) |
 | `m`            | Open the similarity threshold box (geometric search) |
 | `[` / `]`      | Shrink / grow the folder tree (move the pane divider) |
+| `E`            | Open the environment picker (view / select / switch environment and tenant) |
 | `r`            | Refresh the folder tree · retry the last failed request |
 | `e`            | Reopen the error overlay for the last failure |
 | `?`            | Open the help pane (every key, grouped by where it works) |
@@ -162,7 +174,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
       updated / UUID, with the Name column frozen while scrolling)
 - [x] Mouse support (click to focus/select, wheel to scroll)
 - [ ] Theming (colour palette configurable)
-- [ ] Tenant switching
+- [x] Environment / tenant picker (`E`: view, select and switch; the choice is
+      saved to PCLI2's config file, and the picker opens by itself when no
+      tenant is configured)
+- [ ] Managing environments and tenants from the TUI (add / remove — deferred
+      to a later iteration)
 - [x] Tenant-wide text search
 - [x] Geometric part-to-part search
 - [x] Asset details popup with clipboard copy

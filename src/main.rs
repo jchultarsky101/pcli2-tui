@@ -120,3 +120,49 @@ fn event_loop(
         }
     }
 }
+
+/// Test-only helpers shared by the `app` and `ui` test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use uuid::Uuid;
+
+    /// The picker's fixture configuration: two environments, `beta` active and
+    /// each remembering a tenant. The environments are read in name order, so
+    /// the picker lists `alpha`, `beta` with the cursor starting on `beta`.
+    pub(crate) const PICKER_CONFIG: &str = r#"active_environment: beta
+active_tenant_uuid: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
+environments:
+  alpha:
+    api_base_url: https://alpha-api.example/v3
+    ui_base_url: https://alpha.example
+    auth_base_url: https://alpha.auth.example/token
+    active_tenant_uuid: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+  beta:
+    api_base_url: https://beta-api.example/v3
+    ui_base_url: https://beta.example
+    auth_base_url: https://beta.auth.example/token
+    active_tenant_uuid: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
+"#;
+
+    /// Runs `body` with `PCLI2_CONFIG_DIR` pointed at a temporary directory
+    /// holding `config_yml`, so a test's configuration reads are hermetic.
+    ///
+    /// The variable is process-global and the test modules run in one process,
+    /// so a single mutex here serialises every user of it: only one
+    /// `with_temp_config` runs at a time, and the variable is only set while
+    /// that one holds the lock. A poisoned lock (an earlier test paniced) is
+    /// recovered from rather than failing this one for it.
+    pub(crate) fn with_temp_config(config_yml: &str, body: impl FnOnce()) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("pcli2-tui-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create the temp config dir");
+        std::fs::write(path.join("config.yml"), config_yml).expect("write the temp config");
+        // SAFETY: the lock above serialises every writer of this variable.
+        unsafe { std::env::set_var("PCLI2_CONFIG_DIR", &path) };
+        body();
+        // SAFETY: the lock is still held.
+        unsafe { std::env::remove_var("PCLI2_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}

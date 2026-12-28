@@ -13,6 +13,7 @@ use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
+use pcli2::configuration::Configuration;
 use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, ErrorOperation, UiMsg};
@@ -108,6 +109,37 @@ pub struct SearchRow {
     /// The similarity percentage (0.0–100.0) of a geometric match. `None` for
     /// a text match, which carries no similarity.
     pub similarity: Option<f64>,
+}
+
+/// One tenant of an environment, for the environment picker. The worker lists
+/// the tenants the user is enabled in; the picker selects among them.
+#[derive(Debug, Clone)]
+pub struct TenantRow {
+    pub uuid: Uuid,
+    /// The tenant's short name — the identifier `pcli2 --tenant` takes.
+    pub name: String,
+    /// The tenant's display name, which may be empty or match the short name.
+    pub display: String,
+}
+
+/// One environment of the configuration, for the environment picker's first
+/// stage. `remembered_tenant` is the tenant the environment last had active —
+/// what switching to it would bring back — and `is_active` marks the
+/// environment the configuration currently names.
+#[derive(Debug, Clone)]
+pub struct PickerEnvRow {
+    pub name: String,
+    pub remembered_tenant: Option<Uuid>,
+    pub is_active: bool,
+}
+
+/// Which list the environment picker is showing. It walks environment →
+/// tenant: [`Environments`] lists the configured environments, [`Tenants`] the
+/// tenants of the one the cursor settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerStage {
+    Environments,
+    Tenants,
 }
 
 /// Every field of one asset, for the details popup (`d`) and the clipboard
@@ -385,6 +417,31 @@ pub struct App {
     /// reference differs is discarded when it arrives.
     geo_reference: Option<(Uuid, String, f64)>,
 
+    /// True while the environment picker (`E`) is open. It is modal over
+    /// everything but the error overlay: it walks environment → tenant and
+    /// switches the configuration's active selection.
+    picker_open: bool,
+    /// Which list the picker is showing.
+    picker_stage: PickerStage,
+    /// The configured environments, read when the picker opened.
+    picker_envs: Vec<PickerEnvRow>,
+    /// Index into `picker_envs`.
+    picker_env_cursor: usize,
+    /// The environment the picker is listing tenants for (`None` in the
+    /// environment stage).
+    picker_env: Option<String>,
+    /// The tenants of `picker_env`, once they arrive.
+    picker_tenants: Vec<TenantRow>,
+    /// Index into `picker_tenants`.
+    picker_tenant_cursor: usize,
+    /// True while the tenant listing is in flight.
+    picker_tenants_loading: bool,
+    /// A tenant-listing failure, shown in place of the list.
+    picker_error: Option<String>,
+    /// The tenant `picker_env` remembers (what switching to it would bring
+    /// back), highlighted in the tenant stage.
+    picker_remembered_tenant: Option<Uuid>,
+
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
     page_size: usize,
@@ -450,6 +507,16 @@ impl App {
             search_sort: None,
             search_sort_desc: false,
             geo_reference: None,
+            picker_open: false,
+            picker_stage: PickerStage::Environments,
+            picker_envs: Vec::new(),
+            picker_env_cursor: 0,
+            picker_env: None,
+            picker_tenants: Vec::new(),
+            picker_tenant_cursor: 0,
+            picker_tenants_loading: false,
+            picker_error: None,
+            picker_remembered_tenant: None,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -631,6 +698,56 @@ impl App {
         self.env.as_deref()
     }
 
+    /// True while the environment picker is open.
+    pub fn picker_open(&self) -> bool {
+        self.picker_open
+    }
+
+    /// Which list the environment picker is showing.
+    pub fn picker_stage(&self) -> PickerStage {
+        self.picker_stage
+    }
+
+    /// The configured environments the picker lists (stage one).
+    pub fn picker_envs(&self) -> &[PickerEnvRow] {
+        &self.picker_envs
+    }
+
+    /// Index into [`Self::picker_envs`].
+    pub fn picker_env_cursor(&self) -> usize {
+        self.picker_env_cursor
+    }
+
+    /// The environment the picker is listing tenants for (stage two).
+    pub fn picker_env(&self) -> Option<&str> {
+        self.picker_env.as_deref()
+    }
+
+    /// The tenants of [`Self::picker_env`] the picker lists (stage two).
+    pub fn picker_tenants(&self) -> &[TenantRow] {
+        &self.picker_tenants
+    }
+
+    /// Index into [`Self::picker_tenants`].
+    pub fn picker_tenant_cursor(&self) -> usize {
+        self.picker_tenant_cursor
+    }
+
+    /// True while the tenant listing is in flight.
+    pub fn picker_tenants_loading(&self) -> bool {
+        self.picker_tenants_loading
+    }
+
+    /// A tenant-listing failure, shown in place of the list.
+    pub fn picker_error(&self) -> Option<&str> {
+        self.picker_error.as_deref()
+    }
+
+    /// The tenant `picker_env` remembers, highlighted in the tenant stage.
+    pub fn picker_remembered_tenant(&self) -> Option<Uuid> {
+        self.picker_remembered_tenant
+    }
+
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -773,6 +890,14 @@ impl App {
             return false;
         }
 
+        // The environment picker is modal over everything but the error
+        // overlay: it walks environment → tenant and takes every key except
+        // the ones that act on it. Navigation underneath stays frozen until
+        // it is dismissed or a switch reconnects.
+        if self.picker_open {
+            return self.handle_picker_key(key, cmd_tx);
+        }
+
         // The help pane is modal over everything but the error overlay: it
         // takes every key except the ones that act on it (`?`/Esc close,
         // q/Ctrl-c quit). Navigation underneath stays frozen until it is
@@ -839,6 +964,12 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.retry(cmd_tx);
+                return false;
+            }
+            // `E` opens the environment picker: view the configured
+            // environments and tenants and switch the active selection.
+            KeyCode::Char('E') => {
+                self.open_picker();
                 return false;
             }
             // The header chip's "e to view": reopen the overlay for the last
@@ -1063,6 +1194,168 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    /// Open the environment picker (`E`): read the configured environments and
+    /// show them, the active one under the cursor. The picker is modal over
+    /// everything but the error overlay.
+    fn open_picker(&mut self) {
+        // The environments live in the configuration file; reading it here (a
+        // small local file) keeps the picker's first stage off the network.
+        match Configuration::load_default() {
+            Ok(config) => {
+                let active = config.get_active_environment();
+                self.picker_envs = config
+                    .list_environments()
+                    .into_iter()
+                    .map(|name| {
+                        let is_active = active.as_deref() == Some(name.as_str());
+                        let remembered_tenant = config
+                            .get_environment_config(&name)
+                            .and_then(|env| env.active_tenant_uuid);
+                        PickerEnvRow {
+                            is_active,
+                            remembered_tenant,
+                            name,
+                        }
+                    })
+                    .collect();
+                // The active environment starts under the cursor, when there
+                // is one.
+                self.picker_env_cursor = self
+                    .picker_envs
+                    .iter()
+                    .position(|row| row.is_active)
+                    .unwrap_or(0);
+            }
+            Err(e) => {
+                self.picker_envs = Vec::new();
+                self.picker_env_cursor = 0;
+                self.status = format!("Could not read the configuration: {e}");
+            }
+        }
+        self.picker_stage = PickerStage::Environments;
+        self.picker_env = None;
+        self.picker_tenants.clear();
+        self.picker_tenant_cursor = 0;
+        self.picker_tenants_loading = false;
+        self.picker_error = None;
+        self.picker_remembered_tenant = None;
+        self.picker_open = true;
+    }
+
+    /// Fold a key into the open environment picker. Stage one lists the
+    /// configured environments; Enter fetches the settled environment's
+    /// tenants. Stage two lists them; Enter switches to the settled tenant and
+    /// reconnects. Esc goes back a stage (closing the picker from stage one),
+    /// q/Ctrl-c quits.
+    fn handle_picker_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        match self.picker_stage {
+            PickerStage::Environments => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if self.picker_env_cursor + 1 < self.picker_envs.len() {
+                        self.picker_env_cursor += 1;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.picker_env_cursor = self.picker_env_cursor.saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if let Some(row) = self.picker_envs.get(self.picker_env_cursor) {
+                        self.fetch_picker_tenants(row.name.clone(), cmd_tx);
+                    }
+                }
+                KeyCode::Esc => {
+                    self.picker_open = false;
+                }
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.should_quit = true;
+                    return true;
+                }
+                _ => {}
+            },
+            PickerStage::Tenants => match key.code {
+                // While the listing is in flight there is nothing to move
+                // over: only Esc (back) and quit answer.
+                KeyCode::Char('j') | KeyCode::Down
+                    if !self.picker_tenants_loading
+                        && self.picker_tenant_cursor + 1 < self.picker_tenants.len() =>
+                {
+                    self.picker_tenant_cursor += 1;
+                }
+                KeyCode::Char('k') | KeyCode::Up if !self.picker_tenants_loading => {
+                    self.picker_tenant_cursor = self.picker_tenant_cursor.saturating_sub(1);
+                }
+                KeyCode::Enter if !self.picker_tenants_loading => {
+                    if let (Some(env), Some(tenant)) = (
+                        self.picker_env.clone(),
+                        self.picker_tenants.get(self.picker_tenant_cursor).cloned(),
+                    ) {
+                        self.switch_to(env, &tenant, cmd_tx);
+                    }
+                }
+                KeyCode::Esc => {
+                    // Back to the environment stage.
+                    self.picker_stage = PickerStage::Environments;
+                    self.picker_env = None;
+                    self.picker_tenants.clear();
+                    self.picker_tenant_cursor = 0;
+                    self.picker_tenants_loading = false;
+                    self.picker_error = None;
+                    self.picker_remembered_tenant = None;
+                }
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.should_quit = true;
+                    return true;
+                }
+                _ => {}
+            },
+        }
+        false
+    }
+
+    /// Ask the worker for the settled environment's tenants and show the
+    /// picker's tenant stage (spinner and all). A result whose environment
+    /// differs is discarded when it arrives, so a fast second pick cannot show
+    /// the first environment's tenants.
+    fn fetch_picker_tenants(&mut self, env: String, cmd_tx: &UnboundedSender<ApiCommand>) {
+        // The tenant the environment remembers is what switching to it would
+        // bring back; highlight it once the list arrives.
+        self.picker_remembered_tenant = self
+            .picker_envs
+            .iter()
+            .find(|row| row.name == env)
+            .and_then(|row| row.remembered_tenant);
+        self.picker_env = Some(env.clone());
+        self.picker_stage = PickerStage::Tenants;
+        self.picker_tenants.clear();
+        self.picker_tenant_cursor = 0;
+        self.picker_error = None;
+        self.picker_tenants_loading = true;
+        let _ = cmd_tx.send(ApiCommand::ListTenantsForEnv(env));
+    }
+
+    /// Switch to the settled tenant: write the selection to the configuration
+    /// and reconnect. The picker closes; the header's spinner carries the wait.
+    fn switch_to(&mut self, env: String, tenant: &TenantRow, cmd_tx: &UnboundedSender<ApiCommand>) {
+        self.picker_open = false;
+        self.status = format!("Switching to {env}...");
+        self.request_in_flight = true;
+        self.request_label = "Switching".to_string();
+        let _ = cmd_tx.send(ApiCommand::SwitchTo {
+            env,
+            tenant_uuid: tenant.uuid,
+            tenant_name: tenant.name.clone(),
+            tenant_display: tenant.display.clone(),
+        });
     }
 
     /// Fold a key into the open help pane: `?` or Esc closes it, q/Ctrl-c
@@ -1409,6 +1702,10 @@ impl App {
                 // failed at before, the failure is over.
                 self.error = None;
                 self.error_overlay = false;
+                // This is also where a switch lands: clear the previous
+                // session's selection, search, and popups so the new tenant
+                // starts clean. On the first startup it is a no-op.
+                self.reset_session_view();
                 self.status = "Connected".to_string();
             }
             UiMsg::TreeLoaded { hierarchy } => {
@@ -1511,6 +1808,41 @@ impl App {
                 self.search_loading = false;
                 self.request_in_flight = false;
             }
+            UiMsg::TenantsForEnv { env, tenants } => {
+                // Discard a result that no longer matches the environment on
+                // screen — or one that arrives after the picker has moved on.
+                if self.picker_open
+                    && self.picker_stage == PickerStage::Tenants
+                    && self.picker_env.as_deref() == Some(env.as_str())
+                {
+                    self.picker_tenants = tenants;
+                    self.picker_tenants_loading = false;
+                    // The tenant the environment remembers starts under the
+                    // cursor, when it is in the list.
+                    self.picker_tenant_cursor = self
+                        .picker_tenants
+                        .iter()
+                        .position(|tenant| Some(tenant.uuid) == self.picker_remembered_tenant)
+                        .unwrap_or(0);
+                }
+            }
+            UiMsg::TenantsForEnvFailed { env, message } => {
+                // The failure shows in place of the list rather than as an
+                // error overlay on top of the picker.
+                if self.picker_open
+                    && self.picker_stage == PickerStage::Tenants
+                    && self.picker_env.as_deref() == Some(env.as_str())
+                {
+                    self.picker_tenants_loading = false;
+                    self.picker_error = Some(message);
+                }
+            }
+            UiMsg::NeedTenant => {
+                // No tenant to connect to: open the picker so one can be
+                // chosen right away, instead of an error to retry past.
+                self.open_picker();
+                self.status = "No tenant selected — pick an environment and tenant.".to_string();
+            }
         }
     }
 
@@ -1527,6 +1859,39 @@ impl App {
         if self.cursor >= self.rows.len() {
             self.cursor = self.rows.len().saturating_sub(1);
         }
+    }
+
+    /// Clear everything tied to the session or a search: the folder selection,
+    /// the asset grid, the search surfaces, and the popups. A switch
+    /// reconnects with a fresh tenant, so none of it carries over; the tree
+    /// itself arrives with [`UiMsg::TreeLoaded`].
+    fn reset_session_view(&mut self) {
+        self.expanded.clear();
+        self.cursor = 0;
+        self.assets.clear();
+        self.asset_cursor = 0;
+        self.assets_folder = None;
+        self.assets_loading = false;
+        self.asset_h_scroll = 0;
+        self.sort_column = SortColumn::default();
+        self.sort_desc = false;
+        self.search_input = false;
+        self.search_text.clear();
+        self.search_results = false;
+        self.search_query.clear();
+        self.search_rows.clear();
+        self.search_truncated = false;
+        self.search_cursor = 0;
+        self.search_h_scroll = 0;
+        self.search_loading = false;
+        self.search_geometric = false;
+        self.search_sort = None;
+        self.search_sort_desc = false;
+        self.geo_input = false;
+        self.threshold_text.clear();
+        self.geo_reference = None;
+        self.detail = None;
+        self.help_open = false;
     }
 
     /// Order `assets` by the current sort column. Ties fall back to the name so
@@ -3252,5 +3617,190 @@ mod tests {
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.help_open());
+    }
+
+    // ----- the environment picker -----
+
+    use crate::test_support::{PICKER_CONFIG, with_temp_config};
+
+    const BETA_TENANT: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const OTHER_TENANT: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+    /// A tenant row for the picker tests.
+    fn tenant(uuid: &str, name: &str, display: &str) -> TenantRow {
+        TenantRow {
+            uuid: Uuid::parse_str(uuid).expect("valid uuid"),
+            name: name.to_string(),
+            display: display.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_environment_picker_opens_and_lists_the_environments() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+
+            assert!(app.picker_open());
+            assert_eq!(app.picker_stage(), PickerStage::Environments);
+            let names: Vec<&str> = app
+                .picker_envs()
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["alpha", "beta"]);
+            // The active environment starts under the cursor.
+            let cursor = app.picker_envs()[app.picker_env_cursor()].clone();
+            assert_eq!(cursor.name, "beta");
+            assert!(cursor.is_active);
+            assert_eq!(
+                cursor.remembered_tenant,
+                Some(Uuid::parse_str(BETA_TENANT).unwrap())
+            );
+        });
+    }
+
+    #[test]
+    fn selecting_an_environment_asks_for_its_tenants() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            // The cursor is on `beta`; Enter fetches its tenants.
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            assert_eq!(app.picker_stage(), PickerStage::Tenants);
+            assert_eq!(app.picker_env().unwrap(), "beta");
+            assert!(app.picker_tenants_loading());
+            assert_eq!(
+                app.picker_remembered_tenant(),
+                Some(Uuid::parse_str(BETA_TENANT).unwrap())
+            );
+            match rx.try_recv() {
+                Ok(ApiCommand::ListTenantsForEnv(env)) => assert_eq!(env, "beta"),
+                other => panic!("expected ListTenantsForEnv(beta), got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn the_tenants_arrive_and_the_remembered_one_starts_under_the_cursor() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+            // The remembered tenant is second in the list: the cursor lands on
+            // it, not on the first row.
+            app.handle_msg(UiMsg::TenantsForEnv {
+                env: "beta".to_string(),
+                tenants: vec![
+                    tenant(OTHER_TENANT, "other", "Other Tenant"),
+                    tenant(BETA_TENANT, "demo-1", "Demo Tenant"),
+                ],
+            });
+
+            assert!(!app.picker_tenants_loading());
+            assert_eq!(app.picker_tenants().len(), 2);
+            assert_eq!(
+                app.picker_tenants()[app.picker_tenant_cursor()].uuid,
+                Uuid::parse_str(BETA_TENANT).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn selecting_a_tenant_switches_and_closes_the_picker() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+            app.handle_msg(UiMsg::TenantsForEnv {
+                env: "beta".to_string(),
+                tenants: vec![tenant(BETA_TENANT, "demo-1", "Demo Tenant")],
+            });
+            // The cursor is on the only tenant; Enter switches to it.
+            app.handle_key(key(KeyCode::Enter), &tx);
+
+            assert!(!app.picker_open());
+            // The first command fetched the tenants; the second switches.
+            match rx.try_recv() {
+                Ok(ApiCommand::ListTenantsForEnv(_)) => {}
+                other => panic!("expected ListTenantsForEnv, got {other:?}"),
+            }
+            match rx.try_recv() {
+                Ok(ApiCommand::SwitchTo {
+                    env,
+                    tenant_uuid,
+                    tenant_name,
+                    tenant_display,
+                }) => {
+                    assert_eq!(env, "beta");
+                    assert_eq!(tenant_uuid, Uuid::parse_str(BETA_TENANT).unwrap());
+                    assert_eq!(tenant_name, "demo-1");
+                    assert_eq!(tenant_display, "Demo Tenant");
+                }
+                other => panic!("expected SwitchTo, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn esc_walks_back_through_the_picker() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+            assert_eq!(app.picker_stage(), PickerStage::Tenants);
+            // Esc returns to the environment stage...
+            app.handle_key(key(KeyCode::Esc), &tx);
+            assert_eq!(app.picker_stage(), PickerStage::Environments);
+            assert!(app.picker_open());
+            // ...and Esc again closes the picker.
+            app.handle_key(key(KeyCode::Esc), &tx);
+            assert!(!app.picker_open());
+        });
+    }
+
+    #[test]
+    fn a_missing_tenant_opens_the_picker_by_itself() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+
+            app.handle_msg(UiMsg::NeedTenant);
+
+            assert!(app.picker_open());
+            assert_eq!(app.picker_stage(), PickerStage::Environments);
+            assert_eq!(app.picker_envs().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_stale_tenant_result_is_discarded() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Enter), &tx);
+            // A result for an environment the picker has moved on from is
+            // dropped: go back to the environment stage, then deliver it.
+            app.handle_key(key(KeyCode::Esc), &tx);
+            app.handle_msg(UiMsg::TenantsForEnv {
+                env: "beta".to_string(),
+                tenants: vec![tenant(BETA_TENANT, "demo-1", "Demo Tenant")],
+            });
+
+            assert!(app.picker_tenants().is_empty());
+            assert!(!app.picker_tenants_loading());
+        });
     }
 }

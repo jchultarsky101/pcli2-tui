@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   modal over everything but the error overlay: `?` or Esc closes it, q quits,
   and it opens from the details popup and the search results window too. In
   the input boxes `?` types itself, like every other key.
+- Environment and tenant picker: `E` opens a modal picker that walks the
+  configured environments and then the tenants of the one you settle on (the
+  remembered tenant starts under the cursor, marked `· current`). Enter selects
+  or switches, Esc walks back a stage or closes. Switching writes the active
+  environment and tenant back to PCLI2's config file and reconnects the session
+  on a clean folder view, so the choice persists for `pcli2` and the next TUI
+  run. When no tenant is configured, the picker opens by itself at startup
+  instead of failing; a failed tenant listing says so inside the picker rather
+  than over it. The help pane and the footer hint at the keys.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

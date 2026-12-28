@@ -12,11 +12,12 @@ use uuid::Uuid;
 use pcli2::configuration::Configuration;
 use pcli2::folder_cache::FolderCache;
 use pcli2::folder_hierarchy::FolderHierarchy;
-use pcli2::model::Asset;
+use pcli2::keyring::Keyring;
+use pcli2::model::{Asset, Tenant};
 use pcli2::param_utils::resolve_tenant_by_uuid;
 use pcli2::physna_v3::{PhysnaApiClient, TryDefault};
 
-use crate::app::{AssetRow, SearchRow};
+use crate::app::{AssetRow, SearchRow, TenantRow};
 
 /// How many matches a search collects at most — the CLI's own default. The
 /// results window says `(more)` when the limit cut the set short.
@@ -34,6 +35,20 @@ pub enum ApiCommand {
     /// Geometrically search the whole tenant for parts similar to `asset_uuid`
     /// — every asset whose similarity to it is at least `threshold` percent.
     GeometricSearch { asset_uuid: Uuid, threshold: f64 },
+    /// List the tenants of a (possibly non-active) environment, for the
+    /// environment picker. The worker builds a throwaway client for that
+    /// environment; the active session is untouched.
+    ListTenantsForEnv(String),
+    /// Make `env` the active environment and `tenant_uuid` its active tenant,
+    /// write both to the configuration file, and reconnect to the new
+    /// selection. The name/display are echoed back so the write needs no extra
+    /// round trip.
+    SwitchTo {
+        env: String,
+        tenant_uuid: Uuid,
+        tenant_name: String,
+        tenant_display: String,
+    },
 }
 
 /// What failed. The UI uses this to name the failure ("Listing assets
@@ -52,6 +67,8 @@ pub enum ErrorOperation {
     Searching,
     /// A geometric search failed.
     GeometricSearching,
+    /// Switching the active environment or tenant failed.
+    Switching,
 }
 
 impl ErrorOperation {
@@ -64,6 +81,7 @@ impl ErrorOperation {
             ErrorOperation::ListingAssets => "Listing assets",
             ErrorOperation::Searching => "Searching",
             ErrorOperation::GeometricSearching => "Geometric search",
+            ErrorOperation::Switching => "Switching",
         }
     }
 
@@ -115,6 +133,19 @@ pub enum UiMsg {
         operation: ErrorOperation,
         message: String,
     },
+    /// The tenants of `env` are ready for the environment picker. `env` echoes
+    /// the request so the UI can discard a result that no longer matches the
+    /// environment on screen.
+    TenantsForEnv {
+        env: String,
+        tenants: Vec<TenantRow>,
+    },
+    /// Listing the tenants of `env` failed. The picker shows the message in
+    /// place of the list rather than opening the error overlay over it.
+    TenantsForEnvFailed { env: String, message: String },
+    /// The startup sequence found no active tenant to connect to. The UI opens
+    /// the environment picker so a tenant can be chosen right away.
+    NeedTenant,
 }
 
 /// Everything the command loop needs after a successful startup.
@@ -123,13 +154,24 @@ struct Session {
     tenant_uuid: Uuid,
 }
 
+/// What ended the command loop. `Closed` is the UI thread going away; the
+/// worker is done. `Reconnect` is an environment switch: the configuration now
+/// names a new selection, so the startup sequence runs again to build a fresh
+/// session for it.
+enum LoopOutcome {
+    Closed,
+    Reconnect,
+}
+
 /// Run the worker until the command channel closes (the UI thread has gone).
 ///
 /// The startup sequence (configuration, credentials, tenant, folder tree) is
-/// retryable: when it fails, the worker reports the failure and waits for any
-/// command — the UI's `r` — before running it again. That lets a network blip,
-/// or signing in with `pcli2 auth login` in another shell, recover without
-/// restarting the TUI.
+/// retryable: when it fails, the worker reports the failure and waits for a
+/// command before running it again. That lets a network blip, or signing in
+/// with `pcli2 auth login` in another shell, recover without restarting the
+/// TUI. The environment picker's commands (listing an environment's tenants,
+/// switching) are handled even while startup has not succeeded — they need no
+/// session — and a switch reconnects with the new selection.
 pub async fn api_worker(
     mut cmd_rx: UnboundedReceiver<ApiCommand>,
     result_tx: UnboundedSender<UiMsg>,
@@ -137,17 +179,48 @@ pub async fn api_worker(
     loop {
         match run_startup(&result_tx).await {
             Ok(session) => {
-                command_loop(session, &mut cmd_rx, &result_tx).await;
-                // The channel closed: the UI thread has gone.
-                return;
+                // The command loop runs until the channel closes (the UI thread
+                // has gone) or a switch asks for a reconnect.
+                match command_loop(session, &mut cmd_rx, &result_tx).await {
+                    LoopOutcome::Closed => return,
+                    LoopOutcome::Reconnect => continue,
+                }
             }
             Err(()) => {
-                // The failure was reported. Wait for any command and retry the
-                // startup from the top.
-                match cmd_rx.recv().await {
-                    Some(_) => continue,
-                    None => return,
+                // The failure was reported. The picker's commands need no
+                // session — listing an environment's tenants builds a
+                // throwaway client, and a switch writes the configuration and
+                // reconnects — so they are handled here; anything else retries
+                // the startup from the top.
+                loop {
+                    match cmd_rx.recv().await {
+                        Some(ApiCommand::ListTenantsForEnv(env)) => {
+                            list_tenants_for_env(&env, &result_tx).await;
+                            // Startup is still needed: keep waiting.
+                        }
+                        Some(ApiCommand::SwitchTo {
+                            env,
+                            tenant_uuid,
+                            tenant_name,
+                            tenant_display,
+                        }) => {
+                            match write_switch(&env, tenant_uuid, &tenant_name, &tenant_display) {
+                                // The selection is on disk: reconnect with it.
+                                Ok(()) => break,
+                                Err(message) => {
+                                    let _ = result_tx.send(UiMsg::Error {
+                                        operation: ErrorOperation::Switching,
+                                        message,
+                                    });
+                                    // Keep waiting: nothing was written.
+                                }
+                            }
+                        }
+                        Some(_) => break,
+                        None => return,
+                    }
                 }
+                continue;
             }
         }
     }
@@ -184,11 +257,10 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
     };
 
     let Some(tenant_uuid) = config.get_active_tenant_uuid() else {
-        let _ = result_tx.send(UiMsg::Error {
-            operation: ErrorOperation::Connecting,
-            message: "No active tenant is configured. Select one with `pcli2 tenant use`."
-                .to_string(),
-        });
+        // No tenant to connect to: rather than an error the user has to read
+        // and retry past, ask the UI to open the environment picker so a
+        // tenant can be chosen right away.
+        let _ = result_tx.send(UiMsg::NeedTenant);
         return Err(());
     };
 
@@ -230,12 +302,15 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
     })
 }
 
-/// The command loop, reached once the startup sequence has succeeded.
+/// The command loop, reached once the startup sequence has succeeded. It
+/// returns when the channel closes ([`LoopOutcome::Closed`]) or an environment
+/// switch has been written to the configuration and asks for a reconnect
+/// ([`LoopOutcome::Reconnect`]).
 async fn command_loop(
     session: Session,
     cmd_rx: &mut UnboundedReceiver<ApiCommand>,
     result_tx: &UnboundedSender<UiMsg>,
-) {
+) -> LoopOutcome {
     let Session {
         mut client,
         tenant_uuid,
@@ -378,6 +453,123 @@ async fn command_loop(
                     }
                 }
             }
+            ApiCommand::ListTenantsForEnv(env) => {
+                list_tenants_for_env(&env, result_tx).await;
+            }
+            ApiCommand::SwitchTo {
+                env,
+                tenant_uuid,
+                tenant_name,
+                tenant_display,
+            } => {
+                // Write the new selection to the configuration, then reconnect
+                // with it: the startup sequence reads the configuration back,
+                // so a switch is always a fresh, fully-resolved session.
+                match write_switch(&env, tenant_uuid, &tenant_name, &tenant_display) {
+                    Ok(()) => return LoopOutcome::Reconnect,
+                    Err(message) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::Switching,
+                            message,
+                        });
+                    }
+                }
+            }
         }
     }
+    LoopOutcome::Closed
+}
+
+/// List the tenants of `env` for the picker and report them, succeeding or
+/// failing on the channel. The active session is untouched.
+async fn list_tenants_for_env(env: &str, result_tx: &UnboundedSender<UiMsg>) {
+    match fetch_tenants_for_env(env).await {
+        Ok(tenants) => {
+            let _ = result_tx.send(UiMsg::TenantsForEnv {
+                env: env.to_string(),
+                tenants,
+            });
+        }
+        Err(message) => {
+            let _ = result_tx.send(UiMsg::TenantsForEnvFailed {
+                env: env.to_string(),
+                message,
+            });
+        }
+    }
+}
+
+/// Build a client for `env` and list the tenants the user can use there.
+///
+/// The client is environment-specific: its base URL comes from the environment
+/// and its credentials from that environment's keyring entry. The configuration
+/// is only mutated in memory — the active environment is set to `env` so the
+/// client reads `env`'s URLs — and nothing is written to disk. Tenants the user
+/// is not enabled in are left out: the picker is a selection surface, and a
+/// tenant that cannot be switched to does not belong in it.
+async fn fetch_tenants_for_env(env: &str) -> Result<Vec<TenantRow>, String> {
+    let mut config =
+        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+    config
+        .set_active_environment(env)
+        .map_err(|e| format!("{e}"))?;
+    let client = PhysnaApiClient::new_with_configuration_and_environment(&config, env.to_string());
+
+    let mut keyring = Keyring::default();
+    let (access_token, client_id, client_secret) = keyring
+        .get_environment_credentials(env)
+        .map_err(|e| format!("Could not read the '{env}' credentials: {e}"))?;
+    let Some(access_token) = access_token else {
+        return Err(format!(
+            "Not signed in to '{env}'. Sign in with `pcli2 auth login` first."
+        ));
+    };
+
+    let mut client = client.with_access_token(access_token);
+    if let (Some(client_id), Some(client_secret)) = (client_id, client_secret) {
+        client = client.with_client_credentials(client_id, client_secret);
+    }
+
+    let settings = client
+        .list_tenants()
+        .await
+        .map_err(|e| format!("Could not list the tenants of '{env}': {e}"))?;
+    Ok(settings
+        .into_iter()
+        .filter(|setting| setting.user_enabled)
+        .map(|setting| TenantRow {
+            uuid: setting.tenant_uuid,
+            name: setting.tenant_short_name,
+            display: setting.tenant_display_name,
+        })
+        .collect())
+}
+
+/// Make `env` the active environment and `tenant_uuid` its active tenant, and
+/// write both to the configuration file.
+///
+/// The write is PCLI2's own atomic save, so what the file names afterwards is
+/// what `pcli2` uses next. The name and display come from the picker's own
+/// listing; the selection itself is the UUID.
+fn write_switch(
+    env: &str,
+    tenant_uuid: Uuid,
+    tenant_name: &str,
+    tenant_display: &str,
+) -> Result<(), String> {
+    let mut config =
+        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+    config
+        .set_active_environment(env)
+        .map_err(|e| format!("{e}"))?;
+    let tenant = Tenant {
+        uuid: tenant_uuid,
+        name: tenant_name.to_string(),
+        description: tenant_display.to_string(),
+    };
+    config.set_active_tenant(&tenant);
+    config
+        .save_to_default()
+        .map_err(|e| format!("Could not save the configuration: {e}"))?;
+    Ok(())
 }
