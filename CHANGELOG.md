@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asset grid one step at a time (10%–90%, neither pane squeezed out). Mouse
   hit-testing follows the divider, so clicks keep landing where the panes are
   drawn.
+- `d` and `m` work from either pane: the folder grid's selection is on screen
+  whichever pane has focus, so the details popup and the geometric threshold
+  box open from the tree pane too. Pressing either with nothing under the
+  cursor says so in the status line instead of the press going unanswered,
+  and the folder panes' and the search results window's footers hint at both
+  keys.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.

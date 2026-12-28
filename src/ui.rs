@@ -1151,6 +1151,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("j/k", "move"),
             ("←/→", "scroll"),
             ("PgUp/PgDn", "page"),
+            ("d", "details"),
+            ("m", "similar"),
             ("r", "search again"),
             ("Esc", "close"),
             ("q", "quit"),
@@ -1164,6 +1166,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("h", "collapse"),
                 ("Tab", "switch pane"),
                 ("[ ]", "resize"),
+                ("d", "details"),
+                ("m", "similar"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -1176,6 +1180,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("PgUp/PgDn", "page"),
                 ("Tab", "switch pane"),
                 ("[ ]", "resize"),
+                ("d", "details"),
+                ("m", "similar"),
                 ("/", "search"),
                 ("r", "refresh"),
                 ("q", "quit"),
@@ -1714,10 +1720,13 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_offers_the_resize_keys() {
+    fn the_footer_offers_the_resize_and_asset_keys() {
         let app = App::new();
         let screen = screen_sized(&app, 160, 24);
-        // Both panes hint at the divider's keys.
+        // The tree pane's footer hints at the divider's keys and at `d`/`m`,
+        // which work from either pane.
         assert!(screen.contains("[ ] resize"));
+        assert!(screen.contains("d details"));
+        assert!(screen.contains("m similar"));
     }
 }

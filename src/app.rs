@@ -850,24 +850,36 @@ impl App {
 
     /// Open the details popup for the selected asset: the row under the cursor
     /// in the open search results window, else the asset under the cursor in
-    /// the folder grid (only when that pane has focus — the tree pane has no
-    /// asset context). Returns whether a popup opened.
+    /// the folder grid — whichever pane has focus, the folder grid's selection
+    /// is on screen. Returns whether a popup opened.
     fn open_detail(&mut self) -> bool {
         let detail = if self.search_results {
             self.search_rows
                 .get(self.search_cursor)
                 .map(AssetDetail::from)
-        } else if self.focus == Focus::Assets {
-            self.assets.get(self.asset_cursor).map(AssetDetail::from)
         } else {
-            None
+            self.assets.get(self.asset_cursor).map(AssetDetail::from)
         };
         match detail {
             Some(detail) => {
                 self.detail = Some(detail);
                 true
             }
-            None => false,
+            None => {
+                self.status = self.no_asset_status();
+                false
+            }
+        }
+    }
+
+    /// The status line's explanation for `d`/`m` pressed with nothing under the
+    /// cursor: the search window names its own rows, the folder view points at
+    /// the folder grid.
+    fn no_asset_status(&self) -> String {
+        if self.search_results {
+            "No match under the cursor".to_string()
+        } else {
+            "Select an asset in the folder grid first".to_string()
         }
     }
 
@@ -887,23 +899,22 @@ impl App {
 
     /// Open the geometric threshold box for the selected asset — the row under
     /// the cursor in the open search results window, else the asset under the
-    /// cursor in the folder grid (only when that pane has focus). The box
-    /// pre-fills the last search's threshold (80 the first time). Returns
-    /// whether the box opened.
+    /// cursor in the folder grid (whichever pane has focus, the folder grid's
+    /// selection is on screen). The box pre-fills the last search's threshold
+    /// (80 the first time). Returns whether the box opened.
     fn open_geo_input(&mut self) -> bool {
         // The selected row's identifier and name, whichever grid is in play.
         let selected = if self.search_results {
             self.search_rows
                 .get(self.search_cursor)
                 .map(|row| (row.uuid.as_str(), row.name.as_str()))
-        } else if self.focus == Focus::Assets {
+        } else {
             self.assets
                 .get(self.asset_cursor)
                 .map(|row| (row.uuid.as_str(), row.name.as_str()))
-        } else {
-            None
         };
         let Some((uuid_text, name)) = selected else {
+            self.status = self.no_asset_status();
             return false;
         };
         let Ok(asset_uuid) = Uuid::parse_str(uuid_text) else {
@@ -2584,9 +2595,27 @@ mod tests {
     fn d_does_nothing_without_an_asset_to_show() {
         let mut app = loaded_app();
         let (tx, _rx) = mpsc::unbounded_channel();
-        // The tree pane has no asset context, and no assets are loaded.
+        // No assets are loaded, so there is nothing to show — and the status
+        // line says so instead of the press going unanswered.
         app.handle_key(key(KeyCode::Char('d')), &tx);
         assert!(app.detail().is_none());
+        assert_eq!(app.status(), "Select an asset in the folder grid first");
+    }
+
+    #[test]
+    fn d_and_m_work_from_either_pane() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.focus = Focus::Tree;
+        app.assets = vec![geo_asset("rivet")];
+
+        // The folder grid's selection is on screen whichever pane has focus:
+        // `d` opens the popup and `m` the threshold box from the tree pane.
+        app.handle_key(key(KeyCode::Char('d')), &tx);
+        assert!(app.detail().is_some());
+        app.handle_key(key(KeyCode::Esc), &tx);
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        assert!(app.geo_input_open());
     }
 
     #[test]
@@ -2652,11 +2681,12 @@ mod tests {
         assert!(app.geo_input_open());
         assert_eq!(app.threshold_text(), "80");
 
-        // The tree pane has no asset context: `m` does nothing there.
+        // The folder grid's selection is on screen whichever pane has focus:
+        // `m` opens the box from the tree pane too.
         app.handle_key(key(KeyCode::Esc), &tx);
         app.focus = Focus::Tree;
         app.handle_key(key(KeyCode::Char('m')), &tx);
-        assert!(!app.geo_input_open());
+        assert!(app.geo_input_open());
     }
 
     #[test]
