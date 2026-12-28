@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 - Theming: `t` opens a theme picker that lists the built-in colour themes —
   `default`, `nord`, `gruvbox`, and `tokyo-night`. The theme under the cursor is
