@@ -42,10 +42,11 @@ const STATUS_WIDTH: u16 = 11;
 const DATE_WIDTH: u16 = 11;
 /// The full hyphenated UUID (8-4-4-4-12).
 const UUID_WIDTH: u16 = 36;
-/// The geometric grid's Similarity column: the "Similarity" header plus the
-/// widest percentage ("100.0%"). Only geometric matches grow the column; a
-/// text match carries no similarity.
-const SIMILARITY_WIDTH: u16 = 11;
+/// The geometric grid's Similarity column: the "Similarity" header plus its
+/// `▲`/`▼` sort marker when the column is the active sort — the widest the
+/// header ever gets. Only geometric matches grow the column; a text match
+/// carries no similarity.
+const SIMILARITY_WIDTH: u16 = 12;
 /// The search grid's Path column grows to the longest match's path, so full
 /// paths display, capped at this width so one pathological path cannot blow the
 /// layout up; longer paths are truncated with an ellipsis. Search is
@@ -630,26 +631,28 @@ fn render_search_results(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiSt
 
     frame.render_widget(block, window);
 
+    // The header comes from the sort cycle, whose order is the grid's
+    // left-to-right column order; the active sort column wears the same
+    // `▲`/`▼` marker and accent as the folder grid's. An unsorted window
+    // (the API's own order) marks nothing.
     let header = Row::new(
-        [
-            "Name",
-            "Path",
-            "Assembly",
-            "Type",
-            "Status",
-            "Created",
-            "Updated",
-            "UUID",
-            "Similarity",
-        ]
-        .iter()
-        .take(8 + usize::from(geometric))
-        .map(|label| {
-            Cell::new(Span::styled(
-                *label,
-                Style::default().add_modifier(Modifier::BOLD),
-            ))
-        }),
+        SortColumn::SEARCH_GEO
+            .iter()
+            .take(8 + usize::from(geometric))
+            .map(|column| {
+                let active = app.search_sort_column() == Some(*column);
+                let label = match active {
+                    true => format!(
+                        "{} {}",
+                        column.label(),
+                        if app.search_sort_desc() { "▼" } else { "▲" }
+                    ),
+                    false => column.label().to_string(),
+                };
+                let style = Style::default().add_modifier(Modifier::BOLD);
+                let style = if active { style.fg(ACCENT) } else { style };
+                Cell::new(Span::styled(label, style))
+            }),
     );
 
     let rows: Vec<Row> = app
@@ -1150,6 +1153,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         &[
             ("j/k", "move"),
             ("←/→", "scroll"),
+            ("s", "sort"),
+            ("S", "reverse"),
             ("PgUp/PgDn", "page"),
             ("d", "details"),
             ("m", "similar"),
@@ -1702,6 +1707,76 @@ mod tests {
         assert!(screen.contains("87.5%"));
         // The text window's query title is gone.
         assert!(!screen.contains("Search \""));
+    }
+
+    /// Open the text results window with one match, through the public keys.
+    fn app_with_search_window() -> App {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_key(key(KeyCode::Char('/')), &tx);
+        for ch in "rivet".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.handle_key(key(KeyCode::Enter), &tx);
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![row_with_path("/fixtures/rivet.glb")],
+            truncated: false,
+        });
+        app
+    }
+
+    #[test]
+    fn the_search_window_marks_the_active_sort_column() {
+        let mut app = app_with_search_window();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Unsorted: the API's own order, no marker on any header.
+        let screen = screen_sized(&app, 160, 24);
+        assert!(screen.contains("Name"));
+        assert!(!screen.contains("Name ▲"));
+
+        // `s` sorts by Name: the header wears the marker.
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        let screen = screen_sized(&app, 160, 24);
+        assert!(screen.contains("Name ▲"));
+
+        // `S` reverses: the marker flips.
+        app.handle_key(key(KeyCode::Char('S')), &tx);
+        let screen = screen_sized(&app, 160, 24);
+        assert!(screen.contains("Name ▼"));
+    }
+
+    #[test]
+    fn the_geometric_window_marks_similarity_when_it_is_the_active_sort() {
+        let mut app = app_with_one_asset();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // Open the geometric window: `m`, run with the pre-filled threshold.
+        app.handle_key(key(KeyCode::Char('m')), &tx);
+        app.handle_key(key(KeyCode::Enter), &tx);
+        app.handle_msg(UiMsg::GeometricResults {
+            asset_uuid: Uuid::parse_str("0d9ff1e6-1234-5678-9abc-def012345678").unwrap(),
+            threshold: 80.0,
+            rows: vec![SearchRow {
+                name: "rivet_copy.glb".to_string(),
+                uuid: "1a2b3c4d-5e6f-4789-abcd-ef0123456789".to_string(),
+                path: "/fixtures/rivet_copy.glb".to_string(),
+                is_assembly: false,
+                extension: Some("glb".to_string()),
+                status: "finished".to_string(),
+                created_at: None,
+                updated_at: None,
+                similarity: Some(87.5),
+            }],
+        });
+
+        // The cycle grows Similarity: from Name it takes eight more presses
+        // (Path, Assembly, Type, Status, Created, Updated, Uuid, Similarity).
+        for _ in 0..9 {
+            app.handle_key(key(KeyCode::Char('s')), &tx);
+        }
+        let screen = screen_sized(&app, 160, 24);
+        assert!(screen.contains("Similarity ▲"));
     }
 
     #[test]

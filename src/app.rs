@@ -5,6 +5,7 @@
 //! ([`crate::api`]); the worker sends [`crate::api::UiMsg`]s back and the app
 //! folds them into state. Keys are translated to [`crate::api::ApiCommand`]s.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -207,12 +208,16 @@ pub enum SortColumn {
     Created,
     Updated,
     Uuid,
+    /// The search grid's Path column — where a tenant-wide match lives.
+    Path,
+    /// The geometric grid's Similarity column — the match percentage.
+    Similarity,
 }
 
 impl SortColumn {
-    /// The sortable columns, in the order `s` cycles through them. This is also
-    /// the grid's left-to-right column order (the renderer and the sorter read
-    /// the same shape).
+    /// The folder grid's sortable columns, in the order `s` cycles through
+    /// them. This is also the grid's left-to-right column order (the renderer
+    /// and the sorter read the same shape).
     pub const ALL: [SortColumn; 7] = [
         SortColumn::Name,
         SortColumn::Assembly,
@@ -223,10 +228,44 @@ impl SortColumn {
         SortColumn::Uuid,
     ];
 
+    /// The search grid's sortable columns: the folder grid's plus Path, in
+    /// the grid's left-to-right order.
+    pub const SEARCH: [SortColumn; 8] = [
+        SortColumn::Name,
+        SortColumn::Path,
+        SortColumn::Assembly,
+        SortColumn::Type,
+        SortColumn::Status,
+        SortColumn::Created,
+        SortColumn::Updated,
+        SortColumn::Uuid,
+    ];
+
+    /// The geometric grid's sortable columns: the search grid's plus
+    /// Similarity, in the grid's left-to-right order.
+    pub const SEARCH_GEO: [SortColumn; 9] = [
+        SortColumn::Name,
+        SortColumn::Path,
+        SortColumn::Assembly,
+        SortColumn::Type,
+        SortColumn::Status,
+        SortColumn::Created,
+        SortColumn::Updated,
+        SortColumn::Uuid,
+        SortColumn::Similarity,
+    ];
+
     /// The next column in the cycle (wraps around).
     pub fn next(self) -> SortColumn {
-        let index = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
-        Self::ALL[(index + 1) % Self::ALL.len()]
+        self.next_in(&Self::ALL)
+    }
+
+    /// The next column in `cycle` after this one (wraps around). A column
+    /// outside the cycle — it cannot be, the state is only set from one —
+    /// restarts the cycle.
+    pub fn next_in(self, cycle: &[SortColumn]) -> SortColumn {
+        let index = cycle.iter().position(|c| *c == self).unwrap_or(0);
+        cycle[(index + 1) % cycle.len()]
     }
 
     /// The header label for this column.
@@ -239,6 +278,8 @@ impl SortColumn {
             SortColumn::Created => "Created",
             SortColumn::Updated => "Updated",
             SortColumn::Uuid => "UUID",
+            SortColumn::Path => "Path",
+            SortColumn::Similarity => "Similarity",
         }
     }
 }
@@ -327,6 +368,13 @@ pub struct App {
     /// matches: the window grows a Similarity column and says what it is
     /// similar *to*.
     search_geometric: bool,
+    /// The column the search results are sorted by, or `None` while they are in
+    /// the API's own order (relevance for a text search, similarity for a
+    /// geometric one) — the window's natural order, shown until `s` sorts it.
+    /// Each run starts unsorted; the sort is a view of the current results.
+    search_sort: Option<SortColumn>,
+    /// Whether the search results' sort is descending.
+    search_sort_desc: bool,
     /// The geometric search's reference: `(asset uuid, name, threshold)`. Set
     /// when `m` opens the threshold box, updated when the search runs. `r`
     /// re-runs it, the box pre-fills its threshold, and a result whose
@@ -394,6 +442,8 @@ impl App {
             geo_input: false,
             threshold_text: String::new(),
             search_geometric: false,
+            search_sort: None,
+            search_sort_desc: false,
             geo_reference: None,
             page_size: 10,
             tenant_name: None,
@@ -524,6 +574,17 @@ impl App {
         self.geo_reference
             .as_ref()
             .map(|(_, name, _)| name.as_str())
+    }
+
+    /// The column the search results are sorted by, or `None` while they are
+    /// in the API's own order.
+    pub fn search_sort_column(&self) -> Option<SortColumn> {
+        self.search_sort
+    }
+
+    /// Whether the search results' sort is descending.
+    pub fn search_sort_desc(&self) -> bool {
+        self.search_sort_desc
     }
 
     /// True when the last failure was a search — the results window uses this
@@ -772,9 +833,9 @@ impl App {
                 return false;
             }
             // `d` opens the details popup for the selected asset — from the
-            // folder grid or from the open search results window. It does
-            // nothing when there is no asset to show (the tree pane has no
-            // asset context).
+            // folder grid or from the open search results window, whichever
+            // pane has focus. It does nothing when there is no asset to show
+            // (the status line says so).
             KeyCode::Char('d') => {
                 self.open_detail();
                 return false;
@@ -994,6 +1055,10 @@ impl App {
         self.search_rows.clear();
         self.search_cursor = 0;
         self.search_h_scroll = 0;
+        // Each run starts in the API's own order (similarity here); the sort
+        // is a view of the results on screen, not a standing preference.
+        self.search_sort = None;
+        self.search_sort_desc = false;
         // Geometric results are not cut short by a limit: the worker pages
         // through everything the endpoint has.
         self.search_truncated = false;
@@ -1057,6 +1122,10 @@ impl App {
         self.search_rows.clear();
         self.search_cursor = 0;
         self.search_h_scroll = 0;
+        // Each run starts in the API's own order (relevance here); the sort
+        // is a view of the results on screen, not a standing preference.
+        self.search_sort = None;
+        self.search_sort_desc = false;
         self.search_truncated = false;
         self.search_loading = true;
         self.status = "Searching...".to_string();
@@ -1068,9 +1137,10 @@ impl App {
     }
 
     /// Fold a key into the open search results window: navigation, horizontal
-    /// scroll, `r` to run the window's search again, `d` to open the details
-    /// popup, `m` to search for parts similar to the row under the cursor, `e`
-    /// to reopen the error overlay, Esc to close the window, q/Ctrl-c to quit.
+    /// scroll, `s`/`S` to sort the results, `r` to run the window's search
+    /// again, `d` to open the details popup, `m` to search for parts similar to
+    /// the row under the cursor, `e` to reopen the error overlay, Esc to close
+    /// the window, q/Ctrl-c to quit.
     fn handle_search_results_key(
         &mut self,
         key: KeyEvent,
@@ -1110,6 +1180,31 @@ impl App {
             // Horizontal scroll of the grid when its columns do not all fit.
             KeyCode::Left => self.scroll_search_h(-i32::from(H_SCROLL_STEP)),
             KeyCode::Right => self.scroll_search_h(i32::from(H_SCROLL_STEP)),
+            // `s` cycles the sort column and `S` reverses the direction — the
+            // same keys and language as the folder grid. The first press
+            // sorts by Name; until then the results are in the API's own
+            // order (relevance / similarity), unmarked.
+            KeyCode::Char('s') => {
+                let cycle: &[SortColumn] = if self.search_geometric {
+                    &SortColumn::SEARCH_GEO
+                } else {
+                    &SortColumn::SEARCH
+                };
+                self.search_sort = Some(
+                    self.search_sort
+                        .map_or(cycle[0], |column| column.next_in(cycle)),
+                );
+                self.sort_search_rows();
+            }
+            KeyCode::Char('S') => {
+                self.search_sort_desc = !self.search_sort_desc;
+                if self.search_sort.is_none() {
+                    // Reversing an unsorted list starts the sort at Name,
+                    // descending — the same first column `s` would pick.
+                    self.search_sort = Some(SortColumn::Name);
+                }
+                self.sort_search_rows();
+            }
             // `r` runs the window's search again — the same "refresh"
             // language as the folder view: the geometric search re-runs with
             // its reference and threshold, the text search with its query.
@@ -1305,6 +1400,10 @@ impl App {
                 // took over the window).
                 if query == self.search_query && !self.search_geometric {
                     self.search_rows = rows;
+                    // The results arrive in the API's order; a sort pressed
+                    // while the request was in flight applies here (and a
+                    // `None` sort leaves the relevance order alone).
+                    self.sort_search_rows();
                     self.search_truncated = truncated;
                     self.search_loading = false;
                     self.search_cursor = 0;
@@ -1332,6 +1431,10 @@ impl App {
                     .is_some_and(|(uuid, _, t)| *uuid == asset_uuid && *t == threshold)
                 {
                     self.search_rows = rows;
+                    // The results arrive in the API's order (similarity); a
+                    // sort pressed while the request was in flight applies
+                    // here (and a `None` sort leaves that order alone).
+                    self.sort_search_rows();
                     self.search_truncated = false;
                     self.search_loading = false;
                     self.search_cursor = 0;
@@ -1390,6 +1493,41 @@ impl App {
                 SortColumn::Created => a.created_at.cmp(&b.created_at),
                 SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
                 SortColumn::Uuid => a.uuid.cmp(&b.uuid),
+                // The folder grid's cycle never selects these: they are the
+                // search grid's columns.
+                SortColumn::Path | SortColumn::Similarity => Ordering::Equal,
+            };
+            let tiebreak = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            let order = primary.then(tiebreak);
+            if desc { order.reverse() } else { order }
+        });
+    }
+
+    /// Sort the search results by the window's active sort column. With no
+    /// column active (`None`) the results stay in the API's own order —
+    /// relevance for a text search, similarity for a geometric one — which is
+    /// what the window shows until `s` sorts it.
+    fn sort_search_rows(&mut self) {
+        let Some(column) = self.search_sort else {
+            return;
+        };
+        let desc = self.search_sort_desc;
+        self.search_rows.sort_by(|a, b| {
+            let primary = match column {
+                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortColumn::Path => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
+                SortColumn::Assembly => a.is_assembly.cmp(&b.is_assembly),
+                SortColumn::Type => a.extension.cmp(&b.extension),
+                SortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
+                SortColumn::Created => a.created_at.cmp(&b.created_at),
+                SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
+                SortColumn::Uuid => a.uuid.cmp(&b.uuid),
+                // A text match carries no similarity; in the geometric window
+                // every match has one, so the comparison never meets a `None`.
+                SortColumn::Similarity => a
+                    .similarity
+                    .partial_cmp(&b.similarity)
+                    .unwrap_or(Ordering::Equal),
             };
             let tiebreak = a.name.to_lowercase().cmp(&b.name.to_lowercase());
             let order = primary.then(tiebreak);
@@ -2459,6 +2597,92 @@ mod tests {
         assert_eq!(app.search_rows().len(), 1);
         assert!(app.search_truncated());
         assert!(app.error().is_none());
+    }
+
+    #[test]
+    fn s_sorts_the_search_results_and_cycles_the_column() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        // The API's order — relevance, not alphabetical — and no sort marked.
+        app.search_rows = vec![search_row("zeta"), search_row("alpha"), search_row("mid")];
+        app.search_loading = false;
+        assert_eq!(app.search_sort_column(), None);
+
+        // `s` sorts by Name ascending.
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Name));
+        assert!(!app.search_sort_desc());
+        let names: Vec<&str> = app.search_rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "mid", "zeta"]);
+
+        // `s` again cycles to Path, the search grid's second column.
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Path));
+
+        // `S` reverses the direction: the paths (and names) flip.
+        app.handle_key(key(KeyCode::Char('S')), &tx);
+        assert!(app.search_sort_desc());
+        let names: Vec<&str> = app.search_rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["zeta", "mid", "alpha"]);
+    }
+
+    #[test]
+    fn the_geometric_cycle_includes_similarity_and_the_text_cycle_does_not() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // The text window has no Similarity column: from Uuid, `s` wraps to
+        // Name.
+        app.run_search("rivet".to_string(), &tx);
+        app.search_sort = Some(SortColumn::Uuid);
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Name));
+
+        // The geometric window's cycle grows the Similarity column.
+        app.search_sort = Some(SortColumn::Uuid);
+        app.search_geometric = true;
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Similarity));
+    }
+
+    #[test]
+    fn each_run_starts_unsorted_and_reverse_starts_at_name() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+
+        // Sort, then run again: the new run starts in the API's order — the
+        // sort is a view of the results on screen, not a standing preference.
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Name));
+        app.run_search("bolt".to_string(), &tx);
+        assert_eq!(app.search_sort_column(), None);
+
+        // `S` on an unsorted list starts the sort at Name, descending.
+        app.handle_key(key(KeyCode::Char('S')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Name));
+        assert!(app.search_sort_desc());
+    }
+
+    #[test]
+    fn a_sort_pressed_while_loading_applies_when_results_arrive() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.run_search("rivet".to_string(), &tx);
+        // The request is in flight; `s` marks the column before the results
+        // land.
+        app.handle_key(key(KeyCode::Char('s')), &tx);
+        assert_eq!(app.search_sort_column(), Some(SortColumn::Name));
+
+        // The results arrive in the API's order; the mark applies to them.
+        app.handle_msg(UiMsg::SearchResults {
+            query: "rivet".to_string(),
+            rows: vec![search_row("zeta"), search_row("alpha")],
+            truncated: false,
+        });
+        let names: Vec<&str> = app.search_rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "zeta"]);
     }
 
     #[test]

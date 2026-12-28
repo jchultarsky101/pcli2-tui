@@ -70,6 +70,10 @@ logged in with `pcli2`, the TUI just works.
 - Geometric part-to-part search: `m` asks for a similarity threshold (pre-filled
   with 80), and the tenant's parts that match the selected asset at least that
   closely open in the results window with a Similarity column.
+- Sortable search results: `s` cycles the column and `S` reverses in the
+  results window, with the same `▲`/`▼` markers as the folder grid; the search
+  grid's cycle adds Path and the geometric one adds Similarity. Each run
+  starts in the API's own order (relevance / similarity).
 - Resizable panes: `[`/`]` move the divider between the folder tree and the
   asset grid.
 - Processing status is colour-coded by meaning — finished green, in-flight
@@ -119,8 +123,8 @@ assets.
 | `→` / `←`      | Expand / collapse folder (folder pane) · scroll the asset grid (asset pane) |
 | `PgDn` / `PgUp` | Page down / up through the list         |
 | `g` / `G`      | Jump to top / bottom of the list        |
-| `s`            | Cycle the asset grid's sort column (asset pane) |
-| `S`            | Reverse the sort direction (asset pane)  |
+| `s`            | Cycle the sort column (asset pane · search results window) |
+| `S`            | Reverse the sort direction (asset pane · search results window) |
 | `Tab` / `Shift+Tab` | Switch between the folder and asset panes |
 | `/`            | Open the search input box (search the whole tenant) |
 | `d`            | Open the details popup for the selected asset |

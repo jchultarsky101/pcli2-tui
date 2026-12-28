@@ -84,6 +84,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cursor says so in the status line instead of the press going unanswered,
   and the folder panes' and the search results window's footers hint at both
   keys.
+- Sortable search results: the results window sorts with the same keys and
+  markers as the folder grid — `s` cycles the column, `S` reverses, and the
+  active column wears `▲`/`▼`. The search grid's cycle adds Path, and the
+  geometric one adds Similarity. Each run starts in the API's own order
+  (relevance for a text search, similarity for a geometric one) — the sort is
+  a view of the results on screen, not a standing preference.
 - Mouse support: a click focuses the pane it lands in and selects that row, the
   wheel scrolls the pane under the pointer, and a touchpad's horizontal swipe
   scrolls the asset grid.
