@@ -12,6 +12,23 @@ library.
 > **Status:** early development. The folder/asset browser is in progress; the
 > interface and feature set will evolve.
 
+## Contents
+
+- [What it is](#what-it-is)
+- [Features](#features)
+- [Getting started](#getting-started)
+  - [Requirements](#requirements)
+  - [Installation](#installation)
+  - [First run](#first-run)
+- [Keybindings](#keybindings)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Development](#development)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+---
+
 ## What it is
 
 `pcli2-tui` is a two-pane file-manager-style TUI for a Physna tenant:
@@ -25,11 +42,11 @@ library.
 
 Every API call goes through the
 [PCLI2](https://github.com/jchultarsky101/pcli2) library — there is no separate
-API client and no shell-outs. Authentication, tenant selection, and the folder
-cache are the same ones the `pcli2` command-line tool uses, so once you are
-logged in with `pcli2`, the TUI just works.
+API client and no shell-outs. Authentication, environment/tenant selection, and
+the folder cache are the same ones the `pcli2` command-line tool uses, so once
+you are logged in with `pcli2`, the TUI just works.
 
-```
+```text
  PCLI2 TUI  · [shared] · tenant: demo-1   4 assets
 / › Assembly › parts
 ┌ Folders 5 / 211 ─────────────────────────────────────────────────────┐┌ Assets /Assembly/parts · 2 / 4 ──────────────────────────────────────────────────────────────────────────┐
@@ -42,68 +59,80 @@ logged in with `pcli2`, the TUI just works.
  j/k move · ←/→ scroll · s sort · S reverse · PgUp/PgDn page · Tab switch pane · r refresh · q quit
 ```
 
+---
+
 ## Features
 
-- Folder tree navigation with expand/collapse and an active-folder selection.
-- A breadcrumb line that always shows where you are in the folder tree.
-- Page/scrollbar navigation (`PgUp`/`PgDn`, a position counter, and a scrollbar)
-  for trees with hundreds of folders.
-- A sortable asset grid for the selected folder: name, assembly, type,
+### Browsing
+
+- **Folder tree** with expand/collapse and an active-folder selection, like a
+  web-based file manager.
+- A **breadcrumb line** that always shows where you are in the folder tree.
+- **Pagination** (`PgUp`/`PgDn`, a position counter, and a scrollbar) for trees
+  with hundreds of folders.
+- A **sortable asset grid** for the selected folder: name, assembly, type,
   processing status, created, updated, and UUID. `s` cycles the sort column,
   `S` reverses the direction; the active column is marked in the header. When
   the columns do not fit the pane, the grid scrolls horizontally (`←`/`→`, with
   a scrollbar) and the Name column stays frozen at the left edge.
-- An activity spinner that animates while an API request is in flight, from the
-  moment it is sent until the response is on screen.
-- A modal error overlay when an API call fails: it names the failure, shows the
-  whole message (never truncated), and offers `esc` to dismiss and `r` to
-  retry. Dismissing leaves a header chip (`e` reopens it), and a startup
-  failure is retryable — a network blip recovers without restarting the TUI.
-- Tenant-wide text search: `/` opens a floating input box, Enter searches the
-  whole tenant, and the matches open in a floating results window — a grid that
-  is a superset of the folder's asset list, with the folder path each match
-  lives in (grown to display the full path). `r` runs the query again, `esc`
-  closes the window.
-- Details popup: `d` shows the asset under the cursor's every field — one per
-  line, with the full path never truncated — and `y` copies the same text to the
-  system clipboard. It floats over the open search results window (which stays
-  on screen underneath) or the folder grid, so `d`/`y` always read the row in
-  the view that is actually open.
-- Geometric part-to-part search: `m` asks for a similarity threshold (pre-filled
-  with 80), and the tenant's parts that match the selected asset at least that
-  closely open in the results window with a Similarity column.
-- Sortable search results: `s` cycles the column and `S` reverses in the
+- **Colour-coded** processing status — finished green, in-flight yellow, error
+  red — and assemblies carry a `⚙` icon.
+- **Resizable panes**: `[`/`]` move the divider between the folder tree and the
+  asset grid.
+
+### Search & details
+
+- **Tenant-wide text search**: `/` opens a floating input box, Enter searches
+  the whole tenant, and the matches open in a floating results window — a grid
+  that is a superset of the folder's asset list, with the folder path each match
+  lives in (grown to display the full path).
+- **Geometric part-to-part search**: `m` asks for a similarity threshold
+  (pre-filled with 80), and the tenant's parts that match the selected asset at
+  least that closely open in the results window with a Similarity column.
+- **Sortable search results**: `s` cycles the column and `S` reverses in the
   results window, with the same `▲`/`▼` markers as the folder grid; the search
-  grid's cycle adds Path and the geometric one adds Similarity. Each run
-  starts in the API's own order (relevance / similarity).
-- Environment and tenant picker: `E` opens a modal picker that walks the
+  grid's cycle adds Path and the geometric one adds Similarity.
+- **Details popup**: `d` shows the asset under the cursor's every field — one
+  per line, with the full path never truncated — and `y` copies the same text to
+  the system clipboard. It floats over the open search results window (which
+  stays on screen underneath) or the folder grid.
+
+### Environment & tenants
+
+- **Environment and tenant picker**: `E` opens a modal picker that walks the
   configured environments and then the tenants of the one you settle on, so you
   can view, switch, and remember a choice without leaving the TUI. The active
   environment and tenant are written back to PCLI2's config file, so the next
   `pcli2` run — and the next TUI launch — lands on the same place. When no
   tenant is configured, the picker opens by itself at startup.
-- Help pane: `?` lists every key in the app, grouped by where it works; `?` or
-  Esc closes it.
-- Resizable panes: `[`/`]` move the divider between the folder tree and the
-  asset grid.
-- Processing status is colour-coded by meaning — finished green, in-flight
-  yellow, error red — and assemblies carry a `⚙` icon.
-- Mouse support: click to focus a pane and select a row, the wheel scrolls the
-  pane under the pointer.
-- Vim-style keybindings (with arrow-key aliases), designed not to collide with
-  terminal multiplexers such as Zellij.
-- Reuses the `pcli2` configuration and credential store — no second login.
+- **Reuses the `pcli2` configuration and credential store** — no second login.
 
-## Requirements
+### Interaction
+
+- An **activity spinner** that animates while an API request is in flight, from
+  the moment it is sent until the response is on screen.
+- A **modal error overlay** when an API call fails: it names the failure, shows
+  the whole message (never truncated), and offers `esc` to dismiss and `r` to
+  retry. Dismissing leaves a header chip (`e` reopens it), and a startup failure
+  is retryable — a network blip recovers without restarting the TUI.
+- A **help pane**: `?` lists every key in the app, grouped by where it works;
+  `?` or Esc closes it.
+- **Mouse support**: click to focus a pane and select a row, the wheel scrolls
+  the pane under the pointer.
+- **Vim-style keybindings** (with arrow-key aliases), designed not to collide
+  with terminal multiplexers such as Zellij.
+
+---
+
+## Getting started
+
+### Requirements
 
 - Rust **1.88** or newer (edition 2024).
 - A configured [PCLI2](https://github.com/jchultarsky101/pcli2): an environment
   and credentials. Set these up with the `pcli2` CLI first (`pcli2 auth login`).
-  The TUI opens on the active tenant; if none is configured, its built-in
-  picker lets you choose one, and `E` opens the picker at any time to view or
-  switch environment and tenant.
 
-## Installation
+### Installation
 
 `pcli2-tui` is not yet published. Build it from source alongside a `pcli2`
 checkout:
@@ -115,7 +144,7 @@ cd pcli2-tui
 cargo install --path .
 ```
 
-## Usage
+### First run
 
 ```sh
 pcli2-tui
@@ -124,36 +153,143 @@ pcli2-tui
 The TUI opens on the active tenant's folder tree. Select a folder to list its
 assets. If no tenant is configured yet, the environment picker opens by itself —
 settle on an environment, then a tenant, and the TUI starts browsing. Press `E`
-at any time to view or switch the environment and tenant; the choice is saved
-to PCLI2's config file, so it persists for `pcli2` and the next TUI run too.
+at any time to view or switch the environment and tenant; the choice is saved to
+PCLI2's config file, so it persists for `pcli2` and the next TUI run too.
 
-### Keybindings
+---
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `j` / `↓`      | Move down                               |
-| `k` / `↑`      | Move up                                 |
-| `l` / `Enter`  | Expand folder / open (folder pane)      |
-| `h`            | Collapse folder (folder pane)            |
-| `→` / `←`      | Expand / collapse folder (folder pane) · scroll the asset grid (asset pane) |
-| `PgDn` / `PgUp` | Page down / up through the list         |
-| `g` / `G`      | Jump to top / bottom of the list        |
-| `s`            | Cycle the sort column (asset pane · search results window) |
-| `S`            | Reverse the sort direction (asset pane · search results window) |
-| `Tab` / `Shift+Tab` | Switch between the folder and asset panes |
-| `/`            | Open the search input box (search the whole tenant) |
-| `d`            | Open the details popup for the selected asset |
-| `y`            | Copy the details popup's fields to the clipboard (while it is open) |
-| `m`            | Open the similarity threshold box (geometric search) |
-| `[` / `]`      | Shrink / grow the folder tree (move the pane divider) |
-| `E`            | Open the environment picker (view / select / switch environment and tenant) |
-| `r`            | Refresh the folder tree · retry the last failed request |
-| `e`            | Reopen the error overlay for the last failure |
-| `?`            | Open the help pane (every key, grouped by where it works) |
-| `q` / `Ctrl-c` | Quit                                    |
+## Keybindings
 
-The mouse works too: a click focuses the pane it lands in and selects that row,
-and the wheel scrolls the pane under the pointer.
+Keys are grouped by where they work, matching the in-app help pane (`?`).
+Vim-style bindings have arrow-key aliases.
+
+### Global
+
+| Key | Action |
+| --- | --- |
+| `q` / `Ctrl-c` | Quit |
+| `r` | Refresh the folder tree · retry the last failed request |
+| `e` | Reopen the error overlay for the last failure |
+| `E` | Open the environment picker |
+| `/` | Open the search input box (search the whole tenant) |
+| `d` | Open the details popup for the selected asset |
+| `m` | Open the similarity threshold box (geometric search) |
+| `[` / `]` | Shrink / grow the folder tree (move the pane divider) |
+| `?` | Open the help pane |
+
+### Folder tree
+
+| Key | Action |
+| --- | --- |
+| `j` / `↓` | Move down |
+| `k` / `↑` | Move up |
+| `l` / `Enter` / `→` | Expand folder / open |
+| `h` / `←` | Collapse folder |
+| `PgDn` / `PgUp` | Page down / up |
+| `g` / `G` | Jump to top / bottom |
+| `Tab` | Switch to the asset pane |
+
+### Asset grid
+
+| Key | Action |
+| --- | --- |
+| `j` / `↓` | Move down |
+| `k` / `↑` | Move up |
+| `←` / `→` | Scroll the columns horizontally |
+| `s` | Cycle the sort column |
+| `S` | Reverse the sort direction |
+| `PgDn` / `PgUp` | Page down / up |
+| `g` / `G` | Jump to top / bottom |
+| `Tab` | Switch to the folder tree |
+
+### Search results window
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up |
+| `←` / `→` | Scroll the columns horizontally |
+| `s` / `S` | Cycle / reverse the sort column |
+| `PgDn` / `PgUp` | Page down / up |
+| `g` / `G` | Jump to top / bottom |
+| `r` | Run the search again |
+| `d` | Open the details popup |
+| `m` | Open the similarity threshold box |
+| `Esc` | Close the window |
+
+### Input boxes
+
+The search box (`/`) and the threshold box (`m`) share these:
+
+| Key | Action |
+| --- | --- |
+| any key | Type into the box |
+| `Enter` | Search |
+| `Esc` | Cancel |
+
+### Environment picker
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up |
+| `Enter` | Select the environment · switch to the tenant |
+| `Esc` | Back a stage · close |
+| `q` | Quit |
+
+### Details popup
+
+| Key | Action |
+| --- | --- |
+| `y` | Copy the popup's fields to the clipboard |
+| `Esc` | Close |
+
+### Error overlay
+
+| Key | Action |
+| --- | --- |
+| `Esc` / `e` | Dismiss |
+| `r` | Retry the failed request |
+
+### Mouse
+
+| Action | Effect |
+| --- | --- |
+| Click | Focus the pane and select that row |
+| Wheel | Scroll the pane under the pointer |
+
+---
+
+## Configuration
+
+`pcli2-tui` reads and writes the same configuration as the `pcli2` CLI — there
+is no separate settings file.
+
+- **Config file:** `config.yml` in the PCLI2 configuration directory —
+  `~/Library/Application Support/pcli2/` on macOS, `~/.config/pcli2/` on Linux,
+  `%APPDATA%\pcli2\` on Windows. Set `PCLI2_CONFIG_DIR` to point somewhere else.
+- **Credentials:** managed by PCLI2's keyring, alongside the config file.
+- **What the picker writes:** choosing an environment and tenant with `E` (or at
+  first run) sets the active environment and tenant in `config.yml` and saves it
+  atomically. The next `pcli2` run — and the next TUI launch — lands on the same
+  selection.
+
+---
+
+## How it works
+
+`pcli2-tui` keeps the interface responsive by splitting work across two threads:
+
+- **Main thread** runs a synchronous event loop: it reads keys and mouse events,
+  updates the UI state, and draws a frame. It never blocks on I/O.
+- **API worker** is a background task that owns the PCLI2 client. It runs the
+  startup sequence (load configuration, resolve credentials and tenant, fetch the
+  folder hierarchy) and then handles commands — listing assets, searching,
+  switching environment or tenant.
+
+The two communicate over unbounded channels, so a slow or failed request never
+freezes the interface: the activity spinner shows a request in flight, and a
+failure opens the retryable error overlay.
+
+---
 
 ## Development
 
@@ -167,23 +303,27 @@ cargo run --example smoke   # verify the PCLI2 connection end to end
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 
+---
+
 ## Roadmap
 
 - [x] Folder tree + asset browser (in progress)
 - [x] Sortable asset grid (sort on name / assembly / type / status / created /
       updated / UUID, with the Name column frozen while scrolling)
 - [x] Mouse support (click to focus/select, wheel to scroll)
-- [ ] Theming (colour palette configurable)
 - [x] Environment / tenant picker (`E`: view, select and switch; the choice is
       saved to PCLI2's config file, and the picker opens by itself when no
       tenant is configured)
-- [ ] Managing environments and tenants from the TUI (add / remove — deferred
-      to a later iteration)
 - [x] Tenant-wide text search
 - [x] Geometric part-to-part search
 - [x] Asset details popup with clipboard copy
 - [x] Resizable pane divider (`[`/`]` between the folder tree and the asset grid)
+- [ ] Theming (colour palette configurable)
+- [ ] Managing environments and tenants from the TUI (add / remove — deferred
+      to a later iteration)
 - [ ] Upload / download from the TUI
+
+---
 
 ## License
 
