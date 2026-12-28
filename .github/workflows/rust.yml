@@ -1,9 +1,9 @@
 name: Rust
 
-# pcli2-tui depends on the pcli2 library through a path dependency
-# (`pcli2 = { path = "../pcli2" }`), because pcli2 is not yet published to
-# crates.io. pcli2 is a public repository, so each job checks it out as a
-# sibling directory and builds this crate from within its own subdirectory.
+# pcli2-tui depends on the pcli2 library through a git dependency pinned to a
+# tagged release (`pcli2 = { git = "...", tag = "v3.1.0" }`), because pcli2 is
+# not yet published to crates.io. pcli2 is a public repository, so cargo
+# fetches it from GitHub on its own — no sibling checkout needed here.
 #
 # `develop` is a `pull_request` target but deliberately not a `push` one, for the
 # same reason as pcli2: GitFlow feature PRs target `develop`, and gating those is
@@ -23,28 +23,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-      with:
-        path: pcli2-tui
-    - uses: actions/checkout@v7
-      with:
-        repository: jchultarsky101/pcli2
-        path: pcli2
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
     - name: Check formatting
-      working-directory: pcli2-tui
       run: cargo fmt --all -- --check
 
   clippy:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-      with:
-        path: pcli2-tui
-    - uses: actions/checkout@v7
-      with:
-        repository: jchultarsky101/pcli2
-        path: pcli2
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       with:
@@ -54,22 +41,16 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y pkg-config libssl-dev cmake
     - name: Run Clippy
-      working-directory: pcli2-tui
       run: cargo clippy --all-targets --all-features -- -D warnings
 
   audit:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
-      with:
-        path: pcli2-tui
-    - uses: actions/checkout@v7
-      with:
-        repository: jchultarsky101/pcli2
-        path: pcli2
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
     - uses: taiki-e/install-action@cargo-audit
     - name: Audit dependencies
-      working-directory: pcli2-tui
       run: cargo audit
 
   build-and-test:
@@ -81,12 +62,6 @@ jobs:
         rust: [stable]
     steps:
     - uses: actions/checkout@v7
-      with:
-        path: pcli2-tui
-    - uses: actions/checkout@v7
-      with:
-        repository: jchultarsky101/pcli2
-        path: pcli2
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
     - name: Install dependencies (Linux)
@@ -99,8 +74,6 @@ jobs:
       run: |
         brew install --quiet openssl cmake
     - name: Build
-      working-directory: pcli2-tui
       run: cargo build --verbose
     - name: Run tests
-      working-directory: pcli2-tui
       run: cargo test --verbose

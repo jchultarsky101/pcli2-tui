@@ -1,0 +1,74 @@
+name: Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: true
+  pull_request:
+    paths:
+      - .github/scripts/homebrew.py
+      - .github/workflows/publish-homebrew.yml
+      - .github/workflows/release.yml
+      - dist-workspace.toml
+
+permissions:
+  contents: read
+
+jobs:
+  formula:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Exercise the same transformation on the latest cargo-dist release in
+      # PRs; until the first release exists there is nothing to verify against.
+      - name: Fetch regression fixture
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view >/dev/null 2>&1; then
+            gh release download --pattern pcli2-tui.rb --dir generated
+          else
+            echo "No release yet — nothing to verify against."
+            echo "SKIP_VERIFY=1" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'push'
+        with:
+          name: artifacts-build-global
+          path: generated
+      - name: Prepare and verify the formula
+        if: env.SKIP_VERIFY != '1'
+        run: |
+          tap="$(brew --repository local/pcli2-tui)"
+          mkdir -p "$tap/Formula"
+          git init -q "$tap"
+          formula="$tap/Formula/pcli2-tui.rb"
+          cp generated/pcli2-tui.rb "$formula"
+          python3 .github/scripts/homebrew.py "$formula"
+          brew style "$formula"
+          brew install local/pcli2-tui/pcli2-tui
+          brew test local/pcli2-tui/pcli2-tui
+          echo "FORMULA=$formula" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          repository: jchultarsky101/homebrew-pcli2-tui
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Publish verified formula
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: tap
+        run: |
+          cp "$FORMULA" Formula/pcli2-tui.rb
+          git add Formula/pcli2-tui.rb
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "pcli2-tui $GITHUB_REF_NAME"
+          git push

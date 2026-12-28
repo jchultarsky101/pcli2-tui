@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selection and reopening the picker when the one removed was the active
   environment. The name is validated as it is typed (non-empty and not taken),
   and the footer and help pane hint at the keys.
+- One-line installers for every release, built with
+  [cargo-dist](https://github.com/axodotdev/cargo-dist): a shell installer for
+  macOS (Apple Silicon), a PowerShell installer and an MSI for Windows, and a
+  Homebrew formula (`brew install jchultarsky101/pcli2-tui/pcli2-tui`). The
+  installers place the binary — and an updater that keeps it current — in
+  Cargo's bin directory, like PCLI2. `pcli2-tui --version` reports the version.
 
 ### Changed
 - The header title is now the project's display name, `PCLI2 TUI`, with dim

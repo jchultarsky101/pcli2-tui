@@ -6,16 +6,24 @@ rust-version = "1.88"
 description = "A terminal UI for browsing Physna folders and assets, built on the PCLI2 library"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jchultarsky101/pcli2-tui"
+homepage = "https://github.com/jchultarsky101/pcli2-tui"
 readme = "README.md"
 authors = ["Julian Chultarsky <jchultarsky@physna.com>"]
 keywords = ["tui", "physna", "3d", "ratatui", "file-browser"]
 categories = ["command-line-utilities"]
 
+[package.metadata.wix]
+upgrade-guid = "5E755A5E-EFFD-4CA6-B0F4-24121949876E"
+path-guid = "73000050-88F6-433E-A589-455107D66AC5"
+license = false
+eula = false
+
 [dependencies]
-# PCLI2 is not yet published to crates.io, so this is a path dependency for
-# local development. Switch to a git or crates.io dependency before publishing
-# this crate (see CONTRIBUTING.md).
-pcli2 = { path = "../pcli2" }
+# PCLI2 is not yet published to crates.io, so this is a git dependency pinned
+# to a tagged release — the release CI (cargo-dist) checks out this repository
+# only, so a path dependency would not resolve there. Bump the tag when a new
+# PCLI2 release is wanted (see CONTRIBUTING.md).
+pcli2 = { git = "https://github.com/jchultarsky101/pcli2", tag = "v3.1.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 uuid = { version = "1", features = ["serde"] }
 ratatui = "0.30"
@@ -25,3 +33,8 @@ crossterm = "0.29"
 # System clipboard, for copying an asset's fields (`y`). Cross-platform: the
 # native pasteboard on macOS, the selection on X11/Wayland, etc.
 arboard = "3"
+
+# The profile that 'cargo dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

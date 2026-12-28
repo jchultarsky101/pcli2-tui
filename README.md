@@ -139,15 +139,35 @@ you are logged in with `pcli2`, the TUI just works.
 
 ### Installation
 
-`pcli2-tui` is not yet published. Build it from source alongside a `pcli2`
-checkout:
+Every release ships one-line installers (built with
+[cargo-dist](https://github.com/axodotdev/cargo-dist)):
+
+**macOS (Apple Silicon)** — shell installer:
 
 ```sh
-git clone https://github.com/jchultarsky101/pcli2-tui
-cd pcli2-tui
-# The crate depends on a sibling pcli2 checkout (see Cargo.toml).
-cargo install --path .
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/jchultarsky101/pcli2-tui/releases/latest/download/pcli2-tui-installer.sh | sh
 ```
+
+**Windows** — PowerShell installer (an MSI is on the release page too):
+
+```powershell
+irm https://github.com/jchultarsky101/pcli2-tui/releases/latest/download/pcli2-tui-installer.ps1 | iex
+```
+
+**Homebrew**:
+
+```sh
+brew install jchultarsky101/pcli2-tui/pcli2-tui
+```
+
+The installers place `pcli2-tui` — and an updater that keeps it current — in
+Cargo's bin directory (`~/.cargo/bin` on macOS, `%USERPROFILE%\.cargo\bin` on
+Windows), like PCLI2; make sure that directory is on your `PATH`.
+
+To build from source instead, clone the repository and run
+`cargo install --path .` (Rust **1.88** or newer; the `pcli2` library is fetched
+from its GitHub tag automatically).
 
 ### First run
 
@@ -344,7 +364,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
       file. Tenants are fetched live from the API, so they cannot be created or
       removed locally.)
 - [ ] Upload / download from the TUI
-- [ ] Installer and updater scripts — binaries installable from GitHub Releases
+- [x] Installer and updater scripts — binaries installable from GitHub Releases
       (macOS Apple Silicon, Windows), like PCLI2
 
 ---

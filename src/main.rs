@@ -25,7 +25,23 @@ use tokio::sync::mpsc;
 use api::{ApiCommand, UiMsg, api_worker};
 use app::App;
 
+/// The line `--version` answers with, or `None` if no version flag is present.
+///
+/// The release installers test the binary with `--version` (the Homebrew
+/// formula runs it), and it is the quickest way to check an install. It is
+/// answered before the terminal is touched, so it works from any context.
+fn version_arg(mut args: impl Iterator<Item = String>) -> Option<String> {
+    args.any(|arg| arg == "--version" || arg == "-V")
+        .then(|| format!("pcli2-tui {}", env!("CARGO_PKG_VERSION")))
+}
+
 fn main() {
+    // `--version` answers before anything else — see `version_arg`.
+    if let Some(line) = version_arg(std::env::args()) {
+        println!("{line}");
+        return;
+    }
+
     // Restore the terminal if we panic, so a crash does not leave the shell in
     // raw mode on the alternate screen.
     let original_hook = std::panic::take_hook();
@@ -164,5 +180,28 @@ environments:
         // SAFETY: the lock is still held.
         unsafe { std::env::remove_var("PCLI2_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_arg;
+
+    #[test]
+    fn the_version_flag_answers_without_a_terminal() {
+        let expected = Some(format!("pcli2-tui {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            version_arg(["pcli2-tui", "--version"].into_iter().map(String::from)),
+            expected
+        );
+        assert_eq!(
+            version_arg(["pcli2-tui", "-V"].into_iter().map(String::from)),
+            expected
+        );
+        // Without a version flag the TUI starts as usual.
+        assert_eq!(
+            version_arg(["pcli2-tui"].into_iter().map(String::from)),
+            None
+        );
     }
 }
