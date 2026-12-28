@@ -9,7 +9,7 @@
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
-use pcli2::configuration::Configuration;
+use pcli2::configuration::{Configuration, EnvironmentConfig};
 use pcli2::folder_cache::FolderCache;
 use pcli2::folder_hierarchy::FolderHierarchy;
 use pcli2::keyring::Keyring;
@@ -49,6 +49,17 @@ pub enum ApiCommand {
         tenant_name: String,
         tenant_display: String,
     },
+    /// Add a new environment to the configuration file. The UI has validated
+    /// the fields; the worker writes them through PCLI2's own atomic save.
+    AddEnvironment {
+        name: String,
+        api_base_url: String,
+        ui_base_url: String,
+        auth_base_url: String,
+    },
+    /// Remove an environment from the configuration file. PCLI2 clears the
+    /// active environment when the removed one was it.
+    RemoveEnvironment(String),
 }
 
 /// What failed. The UI uses this to name the failure ("Listing assets
@@ -69,6 +80,10 @@ pub enum ErrorOperation {
     GeometricSearching,
     /// Switching the active environment or tenant failed.
     Switching,
+    /// Adding an environment to the configuration failed.
+    AddingEnvironment,
+    /// Removing an environment from the configuration failed.
+    RemovingEnvironment,
 }
 
 impl ErrorOperation {
@@ -82,6 +97,8 @@ impl ErrorOperation {
             ErrorOperation::Searching => "Searching",
             ErrorOperation::GeometricSearching => "Geometric search",
             ErrorOperation::Switching => "Switching",
+            ErrorOperation::AddingEnvironment => "Adding environment",
+            ErrorOperation::RemovingEnvironment => "Removing environment",
         }
     }
 
@@ -146,6 +163,15 @@ pub enum UiMsg {
     /// The startup sequence found no active tenant to connect to. The UI opens
     /// the environment picker so a tenant can be chosen right away.
     NeedTenant,
+    /// An environment was added to the configuration. `name` is the new one;
+    /// the UI refreshes the picker's list and puts it under the cursor.
+    EnvironmentAdded { name: String },
+    /// An environment was removed from the configuration. `name` is the one
+    /// that is gone; `was_active` is whether it was the active environment —
+    /// whose removal clears the active selection (PCLI2 clears the environment,
+    /// the worker also clears the remembered tenant) and asks for a reconnect.
+    /// The UI refreshes the picker's list either way.
+    EnvironmentRemoved { name: String, was_active: bool },
 }
 
 /// Everything the command loop needs after a successful startup.
@@ -216,6 +242,45 @@ pub async fn api_worker(
                                 }
                             }
                         }
+                        Some(ApiCommand::AddEnvironment {
+                            name,
+                            api_base_url,
+                            ui_base_url,
+                            auth_base_url,
+                        }) => {
+                            match write_add_environment(
+                                &name,
+                                &api_base_url,
+                                &ui_base_url,
+                                &auth_base_url,
+                            ) {
+                                Ok(()) => {
+                                    let _ = result_tx.send(UiMsg::EnvironmentAdded { name });
+                                }
+                                Err(message) => {
+                                    let _ = result_tx.send(UiMsg::Error {
+                                        operation: ErrorOperation::AddingEnvironment,
+                                        message,
+                                    });
+                                }
+                            }
+                            // Startup is still needed: keep waiting.
+                        }
+                        Some(ApiCommand::RemoveEnvironment(name)) => {
+                            match write_remove_environment(&name) {
+                                Ok(was_active) => {
+                                    let _ = result_tx
+                                        .send(UiMsg::EnvironmentRemoved { name, was_active });
+                                }
+                                Err(message) => {
+                                    let _ = result_tx.send(UiMsg::Error {
+                                        operation: ErrorOperation::RemovingEnvironment,
+                                        message,
+                                    });
+                                }
+                            }
+                            // Startup is still needed: keep waiting.
+                        }
                         Some(_) => break,
                         None => return,
                     }
@@ -242,6 +307,17 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
         }
     };
 
+    // No tenant to connect to: rather than an error the user has to read and
+    // retry past, ask the UI to open the environment picker so a tenant can be
+    // chosen right away. This is checked before the client is built — a
+    // configuration with no active tenant (for instance, right after the active
+    // environment was removed) has nothing to connect to, and building a client
+    // for it would only fail with a misleading connection error.
+    let Some(tenant_uuid) = config.get_active_tenant_uuid() else {
+        let _ = result_tx.send(UiMsg::NeedTenant);
+        return Err(());
+    };
+
     let mut client = match PhysnaApiClient::try_default() {
         Ok(client) => client,
         Err(e) => {
@@ -254,14 +330,6 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
             });
             return Err(());
         }
-    };
-
-    let Some(tenant_uuid) = config.get_active_tenant_uuid() else {
-        // No tenant to connect to: rather than an error the user has to read
-        // and retry past, ask the UI to open the environment picker so a
-        // tenant can be chosen right away.
-        let _ = result_tx.send(UiMsg::NeedTenant);
-        return Err(());
     };
 
     let tenant = match resolve_tenant_by_uuid(&mut client, &tenant_uuid).await {
@@ -475,6 +543,46 @@ async fn command_loop(
                     }
                 }
             }
+            ApiCommand::AddEnvironment {
+                name,
+                api_base_url,
+                ui_base_url,
+                auth_base_url,
+            } => {
+                // Adding an environment does not touch the session: write it,
+                // report it, and keep serving the current one.
+                match write_add_environment(&name, &api_base_url, &ui_base_url, &auth_base_url) {
+                    Ok(()) => {
+                        let _ = result_tx.send(UiMsg::EnvironmentAdded { name });
+                    }
+                    Err(message) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::AddingEnvironment,
+                            message,
+                        });
+                    }
+                }
+            }
+            ApiCommand::RemoveEnvironment(name) => {
+                match write_remove_environment(&name) {
+                    Ok(was_active) => {
+                        let _ = result_tx.send(UiMsg::EnvironmentRemoved { name, was_active });
+                        if was_active {
+                            // The session pointed at a removed environment:
+                            // reconnect so the startup re-resolves the
+                            // selection (opening the picker when there is no
+                            // tenant left to connect to).
+                            return LoopOutcome::Reconnect;
+                        }
+                    }
+                    Err(message) => {
+                        let _ = result_tx.send(UiMsg::Error {
+                            operation: ErrorOperation::RemovingEnvironment,
+                            message,
+                        });
+                    }
+                }
+            }
         }
     }
     LoopOutcome::Closed
@@ -572,4 +680,137 @@ fn write_switch(
         .save_to_default()
         .map_err(|e| format!("Could not save the configuration: {e}"))?;
     Ok(())
+}
+
+/// Add a new environment to the configuration file.
+///
+/// The fields come validated from the add wizard; the worker still checks the
+/// name is not taken (the configuration on disk is the authority at write
+/// time, and another process — a `pcli2` run in another shell — may have added
+/// one since the picker read it). The new environment is not made active: the
+/// picker puts it under the cursor, and switching to it is a deliberate Enter.
+fn write_add_environment(
+    name: &str,
+    api_base_url: &str,
+    ui_base_url: &str,
+    auth_base_url: &str,
+) -> Result<(), String> {
+    let mut config =
+        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+    if config.has_environment(name) {
+        return Err(format!("An environment named '{name}' already exists."));
+    }
+    let environment = EnvironmentConfig {
+        api_base_url: api_base_url.to_string(),
+        ui_base_url: ui_base_url.to_string(),
+        auth_base_url: auth_base_url.to_string(),
+        active_tenant_uuid: None,
+    };
+    config.add_environment(name.to_string(), environment);
+    config
+        .save_to_default()
+        .map_err(|e| format!("Could not save the configuration: {e}"))?;
+    Ok(())
+}
+
+/// Remove an environment from the configuration file, and report whether it
+/// was the active one.
+///
+/// PCLI2 clears the active environment when the removed one was it; the worker
+/// also clears the remembered tenant, so the removed environment's tenant
+/// cannot come back as a stale top-level fallback on the next startup. The
+/// write is PCLI2's own atomic save.
+fn write_remove_environment(name: &str) -> Result<bool, String> {
+    let mut config =
+        Configuration::load_default().map_err(|e| format!("Could not load configuration: {e}"))?;
+    let was_active = config.get_active_environment().as_deref() == Some(name);
+    config
+        .remove_environment(name)
+        .map_err(|e| format!("{e}"))?;
+    if was_active {
+        config.clear_active_tenant();
+    }
+    config
+        .save_to_default()
+        .map_err(|e| format!("Could not save the configuration: {e}"))?;
+    Ok(was_active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_add_environment, write_remove_environment};
+
+    use pcli2::configuration::Configuration;
+
+    use crate::test_support::{PICKER_CONFIG, with_temp_config};
+
+    #[test]
+    fn adding_an_environment_writes_it_to_the_configuration() {
+        with_temp_config(PICKER_CONFIG, || {
+            let result = write_add_environment(
+                "gamma",
+                "https://gamma-api.example/v3",
+                "https://gamma.example",
+                "https://gamma.auth.example/token",
+            );
+            assert!(result.is_ok(), "{result:?}");
+
+            let config = Configuration::load_default().expect("load the configuration");
+            assert!(config.has_environment("gamma"));
+            let environment = config.get_environment_config("gamma").expect("gamma");
+            assert_eq!(environment.api_base_url, "https://gamma-api.example/v3");
+            // An add never changes the active selection.
+            assert_eq!(config.get_active_environment().as_deref(), Some("beta"));
+        });
+    }
+
+    #[test]
+    fn adding_an_environment_that_exists_is_an_error() {
+        with_temp_config(PICKER_CONFIG, || {
+            let result = write_add_environment("alpha", "https://x", "https://y", "https://z");
+            assert!(result.is_err());
+            // The configuration is unchanged.
+            let config = Configuration::load_default().expect("load the configuration");
+            assert_eq!(config.list_environments(), vec!["alpha", "beta"]);
+        });
+    }
+
+    #[test]
+    fn removing_an_environment_writes_it_out_and_reports_if_it_was_active() {
+        with_temp_config(PICKER_CONFIG, || {
+            // `beta` is the active environment.
+            let was_active = write_remove_environment("beta").expect("remove beta");
+            assert!(was_active);
+
+            let config = Configuration::load_default().expect("load the configuration");
+            assert!(!config.has_environment("beta"));
+            // The active environment and its tenant are cleared with it.
+            assert_eq!(config.get_active_environment(), None);
+            assert_eq!(config.get_active_tenant_uuid(), None);
+            assert_eq!(config.list_environments(), vec!["alpha"]);
+        });
+    }
+
+    #[test]
+    fn removing_an_inactive_environment_keeps_the_active_selection() {
+        with_temp_config(PICKER_CONFIG, || {
+            // `alpha` is not the active environment.
+            let was_active = write_remove_environment("alpha").expect("remove alpha");
+            assert!(!was_active);
+
+            let config = Configuration::load_default().expect("load the configuration");
+            assert!(!config.has_environment("alpha"));
+            // The active environment and its tenant are untouched.
+            assert_eq!(config.get_active_environment().as_deref(), Some("beta"));
+            assert_eq!(config.list_environments(), vec!["beta"]);
+        });
+    }
+
+    #[test]
+    fn removing_an_environment_that_does_not_exist_is_an_error() {
+        with_temp_config(PICKER_CONFIG, || {
+            let result = write_remove_environment("nope");
+            assert!(result.is_err());
+        });
+    }
 }

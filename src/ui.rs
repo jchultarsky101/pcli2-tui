@@ -21,7 +21,7 @@ use ratatui::{
 };
 
 use crate::api::ErrorOperation;
-use crate::app::{App, Focus, PickerStage, SortColumn};
+use crate::app::{AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SortColumn};
 
 /// The focused pane's border and the folder you are in.
 const ACCENT: Color = Color::Cyan;
@@ -543,8 +543,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Threshold box", "type · Enter search · Esc cancel"),
         (
             "Environment picker",
-            "E open · j/k move · Enter select · Esc back/close · q quit",
+            "E open · j/k move · Enter select · a add · d delete · Esc back/close · q quit",
         ),
+        ("Add wizard", "type · Enter next/add · Esc back"),
+        ("Delete confirm", "y delete · Esc cancel"),
         ("Details popup", "y copy · Esc close"),
         ("Error overlay", "Esc/e dismiss · r retry"),
         ("Mouse", "click focus + select · wheel scroll"),
@@ -618,6 +620,17 @@ fn render_help(frame: &mut Frame, area: Rect) {
 /// (closing the picker from stage one). It is modal over everything but the
 /// error overlay, so it clears the panes behind it like the other popups.
 fn render_picker(frame: &mut Frame, app: &App, area: Rect) {
+    // A dialog opened from the environment stage — the add wizard (`a`) or the
+    // delete confirmation (`d`) — is the only bright thing on screen: it
+    // replaces the picker's list until it is answered.
+    if let Some(dialog) = app.picker_dialog() {
+        match dialog {
+            PickerDialog::Add(wizard) => render_add_wizard(frame, wizard, area),
+            PickerDialog::Delete(name) => render_delete_confirm(frame, app, name, area),
+        }
+        return;
+    }
+
     let stage_tenants = app.picker_stage() == PickerStage::Tenants;
     let title = if stage_tenants {
         format!(" Select tenant — {} ", app.picker_env().unwrap_or(""))
@@ -782,6 +795,183 @@ fn picker_hints(stage_tenants: bool) -> Line<'static> {
         Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" quit"),
     ])
+}
+
+/// The add-environment wizard: a small centred panel that opens on `a` from the
+/// environment picker. It walks the fields in order — name, then the API, UI,
+/// and auth URLs — with the field being typed named in the title and the step
+/// counted (`2/4`). Every key types into the field, Enter validates and
+/// advances (adding on the last field), and Esc steps back (closing the wizard
+/// from the first field). The three URL fields start at PCLI2's own defaults, so
+/// Enter accepts them as they are unless a different one is typed.
+fn render_add_wizard(frame: &mut Frame, wizard: &AddWizard, area: Rect) {
+    let (step, total) = wizard.step_number();
+    let title = format!(
+        " Add environment · {} ({step}/{total}) ",
+        wizard.step_label()
+    );
+    // On the last field Enter adds; on the others it advances.
+    let enter_action = if wizard.step == AddStep::AuthUrl {
+        "add"
+    } else {
+        "next"
+    };
+    let hints_text = format!("enter {enter_action} · esc back");
+
+    // The panel sizes itself to the content so nothing is truncated: the
+    // longest of the title, the widest field (so the box does not resize as the
+    // steps change), the validation message, and the hints sets the width (one
+    // column of padding on each side, as in the other popups), capped at the
+    // terminal.
+    let widest_field = [
+        &wizard.name,
+        &wizard.api_base_url,
+        &wizard.ui_base_url,
+        &wizard.auth_base_url,
+    ]
+    .iter()
+    .map(|field| field.chars().count())
+    .max()
+    .unwrap_or(0);
+    let content_width = [
+        title.chars().count(),
+        2 + widest_field + 1,
+        wizard.error.as_deref().unwrap_or("").chars().count(),
+        hints_text.chars().count(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let width = (content_width + 4).min(area.width.saturating_sub(2) as usize) as u16;
+    // The input line, the validation message (blank when there is none), the
+    // hints, and two borders.
+    let height = 5;
+
+    let input = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    // The text budget: borders, padding, and the cursor block. A field longer
+    // than that shows its tail, so the cursor never leaves the box.
+    let budget = (width as usize).saturating_sub(4).saturating_sub(1);
+    let shown: String = wizard
+        .current_text()
+        .chars()
+        .rev()
+        .take(budget)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(MUTED)),
+            Span::raw(shown),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(wizard.error.clone().unwrap_or_default()),
+        Line::from(vec![
+            Span::styled("enter", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" {enter_action} · ")),
+            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" back"),
+        ]),
+    ];
+
+    // Clear the box's area first so the picker behind it does not show through —
+    // the box is an opaque popup, like the other input boxes.
+    frame.render_widget(Clear, input);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        input,
+    );
+}
+
+/// The delete confirmation: a small centred panel that opens on `d` from the
+/// environment picker. It names the environment under the cursor and, when that
+/// one is the active environment, says the active selection will be cleared.
+/// `y` deletes, Esc cancels.
+fn render_delete_confirm(frame: &mut Frame, app: &App, name: &str, area: Rect) {
+    let is_active = app
+        .picker_envs()
+        .iter()
+        .any(|row| row.name == name && row.is_active);
+    let question = format!("Delete environment '{name}' ?");
+    let warning = if is_active {
+        "It is the active environment — the active selection will be cleared."
+    } else {
+        ""
+    };
+    let hints_text = "y delete · Esc cancel";
+
+    let content_width = [
+        question.chars().count(),
+        warning.chars().count(),
+        hints_text.chars().count(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let width = (content_width + 4).min(area.width.saturating_sub(2) as usize) as u16;
+    // The question, the warning (blank when there is none), the hints, and two
+    // borders.
+    let height = 5;
+
+    let input = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .title(" Confirm delete ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(1));
+
+    let lines = vec![
+        Line::from(Span::styled(
+            question,
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        if warning.is_empty() {
+            Line::from("")
+        } else {
+            Line::from(vec![Span::styled(
+                warning,
+                Style::default().fg(Color::Yellow),
+            )])
+        },
+        Line::from(vec![
+            Span::styled("y", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" delete · "),
+            Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" cancel"),
+        ]),
+    ];
+
+    frame.render_widget(Clear, input);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        input,
+    );
 }
 
 /// The width of the search grid's Path column: the longest match's path, so
@@ -1432,21 +1622,32 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     // as one grey run of text. The search windows are modal, so while one is
     // open its own hints replace the pane's.
     let hints: &[(&str, &str)] = if app.picker_open() {
-        // The environment picker's own hints, per stage.
-        if app.picker_stage() == PickerStage::Tenants {
-            &[
+        // The environment picker's own hints, per stage — or, while a dialog
+        // opened from the environment stage is up, the dialog's.
+        match app.picker_dialog() {
+            Some(PickerDialog::Add(wizard)) => {
+                let enter = if wizard.step == AddStep::AuthUrl {
+                    "add"
+                } else {
+                    "next"
+                };
+                &[("Enter", enter), ("Esc", "back")]
+            }
+            Some(PickerDialog::Delete(_)) => &[("y", "delete"), ("Esc", "cancel")],
+            None if app.picker_stage() == PickerStage::Tenants => &[
                 ("j/k", "move"),
                 ("Enter", "switch"),
                 ("Esc", "back"),
                 ("q", "quit"),
-            ]
-        } else {
-            &[
+            ],
+            None => &[
                 ("j/k", "move"),
                 ("Enter", "select"),
+                ("a", "add"),
+                ("d", "delete"),
                 ("Esc", "close"),
                 ("q", "quit"),
-            ]
+            ],
         }
     } else if app.help_open() {
         // The help pane closes on `?` or Esc and quits on q.

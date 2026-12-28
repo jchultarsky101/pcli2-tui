@@ -13,7 +13,9 @@ use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-use pcli2::configuration::Configuration;
+use pcli2::configuration::{
+    Configuration, default_api_base_url, default_auth_base_url, default_ui_base_url,
+};
 use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, ErrorOperation, UiMsg};
@@ -140,6 +142,115 @@ pub struct PickerEnvRow {
 pub enum PickerStage {
     Environments,
     Tenants,
+}
+
+/// A dialog opened from the environment picker's environment stage: the
+/// step-by-step add wizard (`a`) or the delete confirmation (`d`). Both are
+/// modal over the picker's lists and take the keys until they are answered;
+/// the picker behind them stays open.
+#[derive(Debug, Clone)]
+pub enum PickerDialog {
+    /// The step-by-step add-environment wizard.
+    Add(AddWizard),
+    /// The delete confirmation for the named environment.
+    Delete(String),
+}
+
+/// The field the add wizard is typing. The three URL fields start at PCLI2's
+/// own defaults, so Enter accepts them unless the user types an override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddStep {
+    Name,
+    ApiUrl,
+    UiUrl,
+    AuthUrl,
+}
+
+/// The add wizard's state: the field being typed and the fields collected so
+/// far. `error` is a validation message for the current field, shown in the
+/// box; it is cleared on every keypress.
+#[derive(Debug, Clone)]
+pub struct AddWizard {
+    pub step: AddStep,
+    pub name: String,
+    pub api_base_url: String,
+    pub ui_base_url: String,
+    pub auth_base_url: String,
+    pub error: Option<String>,
+}
+
+impl AddWizard {
+    /// A wizard with the name empty and the three URLs at PCLI2's defaults.
+    fn new() -> Self {
+        Self {
+            step: AddStep::Name,
+            name: String::new(),
+            api_base_url: default_api_base_url(),
+            ui_base_url: default_ui_base_url(),
+            auth_base_url: default_auth_base_url(),
+            error: None,
+        }
+    }
+
+    /// The field being typed at the current step.
+    fn current_field(&mut self) -> &mut String {
+        match self.step {
+            AddStep::Name => &mut self.name,
+            AddStep::ApiUrl => &mut self.api_base_url,
+            AddStep::UiUrl => &mut self.ui_base_url,
+            AddStep::AuthUrl => &mut self.auth_base_url,
+        }
+    }
+
+    /// The text of the field being typed, for the renderer.
+    pub fn current_text(&self) -> &str {
+        match self.step {
+            AddStep::Name => &self.name,
+            AddStep::ApiUrl => &self.api_base_url,
+            AddStep::UiUrl => &self.ui_base_url,
+            AddStep::AuthUrl => &self.auth_base_url,
+        }
+    }
+
+    /// The label of the field being typed, for the box's title.
+    pub fn step_label(&self) -> &'static str {
+        match self.step {
+            AddStep::Name => "name",
+            AddStep::ApiUrl => "API base URL",
+            AddStep::UiUrl => "UI base URL",
+            AddStep::AuthUrl => "auth base URL",
+        }
+    }
+
+    /// The step's one-based number and the field count, for the box's title.
+    pub fn step_number(&self) -> (usize, usize) {
+        let index = match self.step {
+            AddStep::Name => 0,
+            AddStep::ApiUrl => 1,
+            AddStep::UiUrl => 2,
+            AddStep::AuthUrl => 3,
+        };
+        (index + 1, 4)
+    }
+}
+
+/// What the add wizard did with a keypress: stay open (with the wizard to put
+/// back), submit (the last field was accepted — the caller sends it), or
+/// cancel (the wizard closes back to the picker's lists).
+enum AddWizardStep {
+    Stay(AddWizard),
+    Submit(AddWizard),
+    Cancel,
+}
+
+/// The URL to write for an add-wizard field: the trimmed input, or PCLI2's
+/// default when the field was left empty, so no URL on disk is ever blank.
+fn url_or_default(typed: &str, default: String) -> String {
+    if typed.is_empty() {
+        default
+    } else {
+        typed.to_string()
+    }
 }
 
 /// Every field of one asset, for the details popup (`d`) and the clipboard
@@ -441,6 +552,10 @@ pub struct App {
     /// The tenant `picker_env` remembers (what switching to it would bring
     /// back), highlighted in the tenant stage.
     picker_remembered_tenant: Option<Uuid>,
+    /// A dialog opened from the picker's environment stage — the add wizard
+    /// (`a`) or the delete confirmation (`d`) — `None` while the picker shows
+    /// its lists. It is modal over them.
+    picker_dialog: Option<PickerDialog>,
 
     /// How many rows a PageUp/PageDown jump moves. The event loop keeps this in
     /// step with the tree pane's height (see `crate::ui::page_size`).
@@ -517,6 +632,7 @@ impl App {
             picker_tenants_loading: false,
             picker_error: None,
             picker_remembered_tenant: None,
+            picker_dialog: None,
             page_size: 10,
             tenant_name: None,
             env: None,
@@ -746,6 +862,12 @@ impl App {
     /// The tenant `picker_env` remembers, highlighted in the tenant stage.
     pub fn picker_remembered_tenant(&self) -> Option<Uuid> {
         self.picker_remembered_tenant
+    }
+
+    /// The dialog opened from the picker's environment stage (the add wizard
+    /// or the delete confirmation), if any.
+    pub fn picker_dialog(&self) -> Option<&PickerDialog> {
+        self.picker_dialog.as_ref()
     }
 
     pub fn status(&self) -> &str {
@@ -1200,6 +1322,29 @@ impl App {
     /// show them, the active one under the cursor. The picker is modal over
     /// everything but the error overlay.
     fn open_picker(&mut self) {
+        self.read_picker_envs();
+        // The active environment starts under the cursor, when there is one.
+        self.picker_env_cursor = self
+            .picker_envs
+            .iter()
+            .position(|row| row.is_active)
+            .unwrap_or(0);
+        self.picker_stage = PickerStage::Environments;
+        self.picker_env = None;
+        self.picker_tenants.clear();
+        self.picker_tenant_cursor = 0;
+        self.picker_tenants_loading = false;
+        self.picker_error = None;
+        self.picker_remembered_tenant = None;
+        // A dialog never survives a re-open: the picker starts on its lists.
+        self.picker_dialog = None;
+        self.picker_open = true;
+    }
+
+    /// Re-read the configured environments into [`Self::picker_envs`]. The
+    /// caller positions the cursor; a configuration that cannot be read empties
+    /// the list and says so in the status line.
+    fn read_picker_envs(&mut self) {
         // The environments live in the configuration file; reading it here (a
         // small local file) keeps the picker's first stage off the network.
         match Configuration::load_default() {
@@ -1220,13 +1365,6 @@ impl App {
                         }
                     })
                     .collect();
-                // The active environment starts under the cursor, when there
-                // is one.
-                self.picker_env_cursor = self
-                    .picker_envs
-                    .iter()
-                    .position(|row| row.is_active)
-                    .unwrap_or(0);
             }
             Err(e) => {
                 self.picker_envs = Vec::new();
@@ -1234,22 +1372,39 @@ impl App {
                 self.status = format!("Could not read the configuration: {e}");
             }
         }
-        self.picker_stage = PickerStage::Environments;
-        self.picker_env = None;
-        self.picker_tenants.clear();
-        self.picker_tenant_cursor = 0;
-        self.picker_tenants_loading = false;
-        self.picker_error = None;
-        self.picker_remembered_tenant = None;
-        self.picker_open = true;
     }
 
-    /// Fold a key into the open environment picker. Stage one lists the
+    /// Re-read the environments after an add or remove changed the
+    /// configuration under the picker, keeping the picker's stage and tenant
+    /// state. The cursor lands on `focus` when that environment is still
+    /// listed, and is clamped otherwise.
+    fn refresh_picker_envs(&mut self, focus: Option<&str>) {
+        self.read_picker_envs();
+        match focus.and_then(|name| self.picker_envs.iter().position(|row| row.name == name)) {
+            Some(index) => self.picker_env_cursor = index,
+            // Clamp the cursor to the last row (or 0 when the list is empty),
+            // so a removed environment cannot leave it out of range.
+            None => {
+                self.picker_env_cursor = self
+                    .picker_env_cursor
+                    .min(self.picker_envs.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Fold a key into the open environment picker. A dialog opened from the
+    /// environment stage (the add wizard or the delete confirmation) is modal
+    /// over the lists and takes the keys first. Otherwise stage one lists the
     /// configured environments; Enter fetches the settled environment's
     /// tenants. Stage two lists them; Enter switches to the settled tenant and
     /// reconnects. Esc goes back a stage (closing the picker from stage one),
     /// q/Ctrl-c quits.
     fn handle_picker_key(&mut self, key: KeyEvent, cmd_tx: &UnboundedSender<ApiCommand>) -> bool {
+        // A dialog opened from the environment stage takes the keys until it
+        // is answered; the picker's lists behind it stay frozen.
+        if self.picker_dialog.is_some() {
+            return self.handle_picker_dialog_key(key, cmd_tx);
+        }
         match self.picker_stage {
             PickerStage::Environments => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -1263,6 +1418,17 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('l') => {
                     if let Some(row) = self.picker_envs.get(self.picker_env_cursor) {
                         self.fetch_picker_tenants(row.name.clone(), cmd_tx);
+                    }
+                }
+                // `a` opens the step-by-step add-environment wizard.
+                KeyCode::Char('a') => {
+                    self.picker_dialog = Some(PickerDialog::Add(AddWizard::new()));
+                }
+                // `d` opens the delete confirmation for the environment under
+                // the cursor. With nothing to delete the press is ignored.
+                KeyCode::Char('d') => {
+                    if let Some(row) = self.picker_envs.get(self.picker_env_cursor) {
+                        self.picker_dialog = Some(PickerDialog::Delete(row.name.clone()));
                     }
                 }
                 KeyCode::Esc => {
@@ -1356,6 +1522,128 @@ impl App {
             tenant_name: tenant.name.clone(),
             tenant_display: tenant.display.clone(),
         });
+    }
+
+    /// Fold a key into the dialog opened from the picker's environment stage:
+    /// the add wizard (`a`) or the delete confirmation (`d`). Ctrl-c quits from
+    /// either. The wizard walks its fields (every key types, Enter validates
+    /// and advances — submitting on the last field — and Esc steps back,
+    /// closing the wizard from the first field); the delete confirmation
+    /// deletes on `y` and cancels on Esc.
+    fn handle_picker_dialog_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) -> bool {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return true;
+        }
+        // The dialog is taken so the handlers below can act on it and put it
+        // back (or leave it closed) without borrowing through the match.
+        match self.picker_dialog.take() {
+            Some(PickerDialog::Add(wizard)) => match self.step_add_wizard(wizard, key) {
+                AddWizardStep::Stay(wizard) => {
+                    self.picker_dialog = Some(PickerDialog::Add(wizard));
+                }
+                AddWizardStep::Submit(wizard) => {
+                    self.submit_add_environment(wizard, cmd_tx);
+                }
+                AddWizardStep::Cancel => {}
+            },
+            Some(PickerDialog::Delete(name)) => match key.code {
+                KeyCode::Char('y') => self.confirm_delete_environment(name, cmd_tx),
+                KeyCode::Esc => {}
+                // Any other key keeps the confirmation open.
+                _ => self.picker_dialog = Some(PickerDialog::Delete(name)),
+            },
+            None => {}
+        }
+        false
+    }
+
+    /// Step the add wizard with a keypress: every printable character types into
+    /// the current field, Backspace deletes, Enter validates and advances
+    /// (submitting on the last field), and Esc steps back (closing the wizard
+    /// from the first field). The name is validated — non-empty and not taken;
+    /// a validation message replaces the field until the next keypress.
+    fn step_add_wizard(&mut self, mut wizard: AddWizard, key: KeyEvent) -> AddWizardStep {
+        // Every keypress starts fresh: a stale validation message would sit
+        // beside text the user has already changed.
+        wizard.error = None;
+        match key.code {
+            KeyCode::Esc => {
+                match wizard.step {
+                    AddStep::Name => return AddWizardStep::Cancel,
+                    AddStep::ApiUrl => wizard.step = AddStep::Name,
+                    AddStep::UiUrl => wizard.step = AddStep::ApiUrl,
+                    AddStep::AuthUrl => wizard.step = AddStep::UiUrl,
+                }
+                AddWizardStep::Stay(wizard)
+            }
+            KeyCode::Enter => match wizard.step {
+                AddStep::Name => {
+                    let name = wizard.name.trim();
+                    if name.is_empty() {
+                        wizard.error = Some("The name cannot be empty.".to_string());
+                    } else if self.picker_envs.iter().any(|row| row.name == name) {
+                        wizard.error =
+                            Some(format!("An environment named '{name}' already exists."));
+                    } else {
+                        wizard.step = AddStep::ApiUrl;
+                    }
+                    AddWizardStep::Stay(wizard)
+                }
+                AddStep::ApiUrl => {
+                    wizard.step = AddStep::UiUrl;
+                    AddWizardStep::Stay(wizard)
+                }
+                AddStep::UiUrl => {
+                    wizard.step = AddStep::AuthUrl;
+                    AddWizardStep::Stay(wizard)
+                }
+                AddStep::AuthUrl => AddWizardStep::Submit(wizard),
+            },
+            KeyCode::Backspace => {
+                wizard.current_field().pop();
+                AddWizardStep::Stay(wizard)
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                wizard.current_field().push(ch);
+                AddWizardStep::Stay(wizard)
+            }
+            _ => AddWizardStep::Stay(wizard),
+        }
+    }
+
+    /// Send the add wizard's fields to the worker. The name is trimmed; an
+    /// empty URL falls back to PCLI2's default, so no field is ever empty on
+    /// disk. The picker stays open; the response refreshes its list and puts
+    /// the new environment under the cursor.
+    fn submit_add_environment(&mut self, wizard: AddWizard, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let name = wizard.name.trim().to_string();
+        let api_base_url = url_or_default(wizard.api_base_url.trim(), default_api_base_url());
+        let ui_base_url = url_or_default(wizard.ui_base_url.trim(), default_ui_base_url());
+        let auth_base_url = url_or_default(wizard.auth_base_url.trim(), default_auth_base_url());
+        self.status = format!("Adding environment {name}...");
+        self.request_in_flight = true;
+        self.request_label = "Adding environment".to_string();
+        let _ = cmd_tx.send(ApiCommand::AddEnvironment {
+            name: name.clone(),
+            api_base_url,
+            ui_base_url,
+            auth_base_url,
+        });
+    }
+
+    /// Send the delete for the confirmed environment. The picker stays open;
+    /// the response refreshes its list, and removing the active environment
+    /// asks the worker to reconnect (the selection is cleared on disk).
+    fn confirm_delete_environment(&mut self, name: String, cmd_tx: &UnboundedSender<ApiCommand>) {
+        self.status = format!("Removing environment {name}...");
+        self.request_in_flight = true;
+        self.request_label = "Removing environment".to_string();
+        let _ = cmd_tx.send(ApiCommand::RemoveEnvironment(name));
     }
 
     /// Fold a key into the open help pane: `?` or Esc closes it, q/Ctrl-c
@@ -1842,6 +2130,30 @@ impl App {
                 // chosen right away, instead of an error to retry past.
                 self.open_picker();
                 self.status = "No tenant selected — pick an environment and tenant.".to_string();
+            }
+            UiMsg::EnvironmentAdded { name } => {
+                // The new environment is in the configuration: refresh the
+                // picker's list and put it under the cursor. The picker stays
+                // as it is; switching to the new environment is a deliberate
+                // Enter, so adding never changes the active selection.
+                self.refresh_picker_envs(Some(name.as_str()));
+                self.request_in_flight = false;
+                self.status = format!("Added environment {name}.");
+            }
+            UiMsg::EnvironmentRemoved { name, was_active } => {
+                // The environment is gone: refresh the picker's list. When it
+                // was the active one the worker cleared the selection and is
+                // reconnecting — the picker opens again when no tenant is left
+                // to connect to — so the status says what to do next.
+                self.refresh_picker_envs(None);
+                self.request_in_flight = false;
+                if was_active {
+                    self.status = format!(
+                        "Removed environment {name} — pick an environment and tenant to continue."
+                    );
+                } else {
+                    self.status = format!("Removed environment {name}.");
+                }
             }
         }
     }
@@ -3802,5 +4114,261 @@ mod tests {
             assert!(app.picker_tenants().is_empty());
             assert!(!app.picker_tenants_loading());
         });
+    }
+
+    // ----- managing environments (add / remove) -----
+
+    #[test]
+    fn the_add_wizard_opens_from_the_picker_and_walks_its_fields() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            // `a` opens the add wizard at the name field.
+            app.handle_key(key(KeyCode::Char('a')), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.step, AddStep::Name);
+                    assert_eq!(wizard.name, "");
+                    // The URLs start at PCLI2's own defaults.
+                    assert!(wizard.api_base_url.starts_with("https://"));
+                    assert!(wizard.ui_base_url.starts_with("https://"));
+                    assert!(wizard.auth_base_url.starts_with("https://"));
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+            // The picker is still open behind the wizard.
+            assert!(app.picker_open());
+
+            // Type a name and advance to the API URL field.
+            for ch in "gamma".chars() {
+                app.handle_key(key(KeyCode::Char(ch)), &tx);
+            }
+            app.handle_key(key(KeyCode::Enter), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.step, AddStep::ApiUrl);
+                    assert_eq!(wizard.name, "gamma");
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+            // Esc steps back to the name field.
+            app.handle_key(key(KeyCode::Esc), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.step, AddStep::Name);
+                    assert_eq!(wizard.name, "gamma");
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn the_add_wizard_rejects_an_empty_name() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Char('a')), &tx);
+            // Enter on the empty name says so and stays on the field.
+            app.handle_key(key(KeyCode::Enter), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.step, AddStep::Name);
+                    assert!(wizard.error.is_some());
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+            // The next keypress clears the message.
+            app.handle_key(key(KeyCode::Char('g')), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.name, "g");
+                    assert!(wizard.error.is_none());
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn the_add_wizard_rejects_a_name_that_is_taken() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Char('a')), &tx);
+            // `alpha` is already configured.
+            for ch in "alpha".chars() {
+                app.handle_key(key(KeyCode::Char(ch)), &tx);
+            }
+            app.handle_key(key(KeyCode::Enter), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Add(wizard)) => {
+                    assert_eq!(wizard.step, AddStep::Name);
+                    assert!(wizard.error.is_some());
+                }
+                other => panic!("expected the add wizard, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn the_add_wizard_submits_the_environment() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Char('a')), &tx);
+            for ch in "gamma".chars() {
+                app.handle_key(key(KeyCode::Char(ch)), &tx);
+            }
+            // Accept the default URLs: Enter through the three URL fields, then
+            // the last Enter submits.
+            app.handle_key(key(KeyCode::Enter), &tx); // name -> api
+            app.handle_key(key(KeyCode::Enter), &tx); // api -> ui
+            app.handle_key(key(KeyCode::Enter), &tx); // ui -> auth
+            app.handle_key(key(KeyCode::Enter), &tx); // auth -> submit
+
+            match rx.try_recv() {
+                Ok(ApiCommand::AddEnvironment {
+                    name,
+                    api_base_url,
+                    ui_base_url,
+                    auth_base_url,
+                }) => {
+                    assert_eq!(name, "gamma");
+                    assert!(api_base_url.starts_with("https://"));
+                    assert!(ui_base_url.starts_with("https://"));
+                    assert!(auth_base_url.starts_with("https://"));
+                }
+                other => panic!("expected AddEnvironment, got {other:?}"),
+            }
+            // The wizard closed and the wait is on; the picker is still open.
+            assert!(app.picker_dialog().is_none());
+            assert!(app.picker_open());
+            assert_eq!(app.status(), "Adding environment gamma...");
+        });
+    }
+
+    #[test]
+    fn the_delete_confirmation_opens_and_deletes() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            // The cursor is on `beta` (the active one); `d` opens the
+            // confirmation for it.
+            app.handle_key(key(KeyCode::Char('d')), &tx);
+            match app.picker_dialog() {
+                Some(PickerDialog::Delete(name)) => assert_eq!(name, "beta"),
+                other => panic!("expected the delete confirmation, got {other:?}"),
+            }
+            // `y` deletes.
+            app.handle_key(key(KeyCode::Char('y')), &tx);
+
+            match rx.try_recv() {
+                Ok(ApiCommand::RemoveEnvironment(name)) => assert_eq!(name, "beta"),
+                other => panic!("expected RemoveEnvironment, got {other:?}"),
+            }
+            assert!(app.picker_dialog().is_none());
+            assert!(app.picker_open());
+            assert_eq!(app.status(), "Removing environment beta...");
+        });
+    }
+
+    #[test]
+    fn the_delete_confirmation_cancels_on_esc() {
+        with_temp_config(PICKER_CONFIG, || {
+            let mut app = App::new();
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            app.handle_key(key(KeyCode::Char('E')), &tx);
+            app.handle_key(key(KeyCode::Char('d')), &tx);
+            assert!(app.picker_dialog().is_some());
+            // Esc cancels: the confirmation closes, the picker stays open.
+            app.handle_key(key(KeyCode::Esc), &tx);
+            assert!(app.picker_dialog().is_none());
+            assert!(app.picker_open());
+        });
+    }
+
+    #[test]
+    fn environment_added_lists_and_focuses_the_new_environment() {
+        // The worker writes the new environment to the configuration; this
+        // fixture stands in for that write so the picker's refresh has it to
+        // read. The refresh re-reads the configuration and puts the new
+        // environment under the cursor.
+        with_temp_config(
+            r#"active_environment: beta
+environments:
+  alpha:
+    api_base_url: https://alpha-api.example/v3
+  beta:
+    api_base_url: https://beta-api.example/v3
+  gamma:
+    api_base_url: https://gamma-api.example/v3
+"#,
+            || {
+                let mut app = App::new();
+                let (tx, _rx) = mpsc::unbounded_channel();
+
+                app.handle_key(key(KeyCode::Char('E')), &tx);
+                app.handle_msg(UiMsg::EnvironmentAdded {
+                    name: "gamma".to_string(),
+                });
+
+                let names: Vec<&str> = app
+                    .picker_envs()
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+                assert_eq!(app.picker_envs()[app.picker_env_cursor()].name, "gamma");
+                assert_eq!(app.status(), "Added environment gamma.");
+            },
+        );
+    }
+
+    #[test]
+    fn environment_removed_refreshes_the_pickers_list() {
+        // The worker removes the environment from the configuration; this
+        // fixture stands in for that write (beta is already gone). The refresh
+        // re-reads the configuration and keeps the cursor in range.
+        with_temp_config(
+            r#"active_environment: alpha
+environments:
+  alpha:
+    api_base_url: https://alpha-api.example/v3
+"#,
+            || {
+                let mut app = App::new();
+                let (tx, _rx) = mpsc::unbounded_channel();
+
+                app.handle_key(key(KeyCode::Char('E')), &tx);
+                // Remove `beta` — it was the active environment.
+                app.handle_msg(UiMsg::EnvironmentRemoved {
+                    name: "beta".to_string(),
+                    was_active: true,
+                });
+
+                let names: Vec<&str> = app
+                    .picker_envs()
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["alpha"]);
+                assert_eq!(
+                    app.status(),
+                    "Removed environment beta — pick an environment and tenant to continue."
+                );
+            },
+        );
     }
 }

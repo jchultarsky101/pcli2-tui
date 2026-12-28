@@ -115,6 +115,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Project scaffolding: dual MIT / Apache-2.0 licensing, CI, contribution guide.
 - `examples/smoke.rs`: read-only check that drives the PCLI2 library end to end
   (configuration, credentials, tenant, folder hierarchy, asset listing).
+- Managing environments from the environment picker: `a` opens a step-by-step
+  add wizard — the name, then the API, UI, and auth base URLs, each pre-filled
+  with PCLI2's own defaults so Enter accepts them as they are — and `d` opens a
+  delete confirmation for the environment under the cursor, which says when that
+  one is the active environment and its selection will be cleared. Both write
+  through PCLI2's own atomic save: adding puts the new environment in the
+  configuration and under the picker's cursor (the active selection is untouched
+  until a deliberate Enter), and removing takes one out — clearing the active
+  selection and reopening the picker when the one removed was the active
+  environment. The name is validated as it is typed (non-empty and not taken),
+  and the footer and help pane hint at the keys.
 
 ### Changed
 - The header title is now the project's display name, `PCLI2 TUI`, with dim
@@ -136,3 +147,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drawn under the popups, which float over them — the same way the folder grid
   stays on screen behind a popup — so `d`/`y` read the row under the cursor in
   the window that is actually open.
+- Removing the active environment no longer ends in a misleading "access token
+  not found" connection error: the startup sequence now checks whether there is a
+  tenant to connect to before building a client, so a configuration with no
+  active tenant — right after the active environment was removed, for instance —
+  reopens the environment picker instead. The first run benefits too: with no
+  configuration yet, the picker opens (ready to add an environment) rather than
+  a connection error to retry past.

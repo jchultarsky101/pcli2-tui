@@ -105,6 +105,11 @@ you are logged in with `pcli2`, the TUI just works.
   environment and tenant are written back to PCLI2's config file, so the next
   `pcli2` run — and the next TUI launch — lands on the same place. When no
   tenant is configured, the picker opens by itself at startup.
+- **Add and remove environments**: `a` in the picker opens a step-by-step wizard
+  — the name, then the API, UI, and auth base URLs, pre-filled with PCLI2's own
+  defaults — and `d` opens a delete confirmation for the environment under the
+  cursor. Both write through PCLI2's own atomic save; removing the active
+  environment clears the selection and reopens the picker.
 - **Reuses the `pcli2` configuration and credential store** — no second login.
 
 ### Interaction
@@ -232,8 +237,22 @@ The search box (`/`) and the threshold box (`m`) share these:
 | --- | --- |
 | `j` / `k` | Move down / up |
 | `Enter` | Select the environment · switch to the tenant |
+| `a` | Add a new environment (wizard) |
+| `d` | Delete the environment under the cursor |
 | `Esc` | Back a stage · close |
 | `q` | Quit |
+
+### Add wizard / delete confirmation
+
+The add wizard (`a`) and the delete confirmation (`d`) open from the picker's
+environment list:
+
+| Key | Action |
+| --- | --- |
+| any key | Type into the field (wizard) |
+| `Enter` | Next field · add on the last (wizard) |
+| `Esc` | Back a field · cancel (wizard), · cancel (confirmation) |
+| `y` | Delete (confirmation) |
 
 ### Details popup
 
@@ -270,7 +289,8 @@ is no separate settings file.
 - **What the picker writes:** choosing an environment and tenant with `E` (or at
   first run) sets the active environment and tenant in `config.yml` and saves it
   atomically. The next `pcli2` run — and the next TUI launch — lands on the same
-  selection.
+  selection. The picker's `a` and `d` add and remove environments through the same
+  atomic save; removing the active environment clears the selection.
 
 ---
 
@@ -319,9 +339,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and release workflow.
 - [x] Asset details popup with clipboard copy
 - [x] Resizable pane divider (`[`/`]` between the folder tree and the asset grid)
 - [ ] Theming (colour palette configurable)
-- [ ] Managing environments and tenants from the TUI (add / remove — deferred
-      to a later iteration)
+- [x] Managing environments from the TUI (`a` adds one through a step-by-step
+      wizard, `d` removes one after a confirmation; both write PCLI2's config
+      file. Tenants are fetched live from the API, so they cannot be created or
+      removed locally.)
 - [ ] Upload / download from the TUI
+- [ ] Installer and updater scripts — binaries installable from GitHub Releases
+      (macOS Apple Silicon, Windows), like PCLI2
 
 ---
 
