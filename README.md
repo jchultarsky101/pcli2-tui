@@ -51,11 +51,11 @@ when you are not.
  PCLI2 TUI  · [shared] · tenant: demo-1   4 assets
 / › Assembly › parts
 ┌ Folders 5 / 211 ─────────────────────────────────────────────────────┐┌ Assets /Assembly/parts · 2 / 4 ──────────────────────────────────────────────────────────────────────────┐
-│▾ /                                                                   ▲││Name ▲          Assembly   Type   Status      Created     Updated     UUID                                │
-│├─ ▾ Assembly                                                        █││part_one.step              step   finished    2026-05-10  2026-06-28  0f9e8d7c-6b5a-4321-9def-0123456789ab│
-││  └─ ▾ parts                                                        █││part_two.step   ⚙          step   finished    2026-05-10  2026-06-28  1a2b3c4d-5e6f-4789-abcd-ef0123456789│
-││     └─ ▸ Sub_A                                                     ║││bracket.stl                stl    finished    2026-05-11  2026-06-28  2b3c4d5e-6f7a-489a-bcde-f0123456789a│
-│└─   alpha                                                           ▼││housing.step               step   processing  2026-05-12  2026-06-28  3c4d5e6f-7a8b-49ab-cdef-0123456789ab│
+│[-] /                                                                 ▲││Name ▲          Assembly   Type   Status      Created     Updated     UUID                                │
+│├─ [-] Assembly                                                      █││part_one.step              step   finished    2026-05-10  2026-06-28  0f9e8d7c-6b5a-4321-9def-0123456789ab│
+││  └─ [-] parts                                                      █││part_two.step   ⚙          step   finished    2026-05-10  2026-06-28  1a2b3c4d-5e6f-4789-abcd-ef0123456789│
+││     └─ [+] Sub_A                                                   ║││bracket.stl                stl    finished    2026-05-11  2026-06-28  2b3c4d5e-6f7a-489a-bcde-f0123456789a│
+│└─     alpha                                                         ▼││housing.step               step   processing  2026-05-12  2026-06-28  3c4d5e6f-7a8b-49ab-cdef-0123456789ab│
 └──────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  j/k move · ←/→ scroll · s sort · S reverse · PgUp/PgDn page · Tab switch pane · r refresh · q quit
 ```
@@ -158,9 +158,9 @@ when you are not.
   is retryable — a network blip recovers without restarting the TUI.
 - A **help pane**: `?` lists every key in the app, grouped by where it works;
   `?` or Esc closes it.
-- **Mouse support**: click to focus a pane and select a row, click a folder's
-  `▸`/`▾` marker to expand or collapse it, the wheel scrolls the pane under the
-  pointer.
+- **Mouse support**: click to focus a pane and select a row, click a folder
+  to show its assets, click its `[+]`/`[-]` marker to expand or collapse it, the
+  wheel scrolls the pane under the pointer.
 - **Vim-style keybindings** (with arrow-key aliases), designed not to collide
   with terminal multiplexers such as Zellij.
 
@@ -390,7 +390,8 @@ refused, and from the error overlay (`l`). It is modal over everything:
 | Action | Effect |
 | --- | --- |
 | Click | Focus the pane and select that row |
-| Click a folder's `▸` / `▾` | Expand the folder and show its assets / collapse it |
+| Click a folder | Show its assets |
+| Click a folder's `[+]` / `[-]` | Expand the folder and show its assets / collapse it |
 | Wheel | Scroll the pane under the pointer |
 
 ---

@@ -460,6 +460,32 @@ async fn run_startup(result_tx: &UnboundedSender<UiMsg>) -> Result<Session, ()> 
     })
 }
 
+/// The next command to run, skipping folder listings that a later one has
+/// already replaced: clicking through several folders queues a listing for
+/// each, but only the last is still wanted. Only listings queued back to back
+/// are skipped, so every other command keeps its place. `pending` holds the
+/// command that ended such a run until the next call.
+async fn next_command(
+    cmd_rx: &mut UnboundedReceiver<ApiCommand>,
+    pending: &mut Option<ApiCommand>,
+) -> Option<ApiCommand> {
+    let mut cmd = match pending.take() {
+        Some(cmd) => cmd,
+        None => cmd_rx.recv().await?,
+    };
+    while matches!(cmd, ApiCommand::ListAssets(_)) {
+        match cmd_rx.try_recv() {
+            Ok(next @ ApiCommand::ListAssets(_)) => cmd = next,
+            Ok(next) => {
+                *pending = Some(next);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(cmd)
+}
+
 /// The command loop, reached once the startup sequence has succeeded. It
 /// returns when the channel closes ([`LoopOutcome::Closed`]) or an environment
 /// switch has been written to the configuration and asks for a reconnect
@@ -473,7 +499,8 @@ async fn command_loop(
         mut client,
         tenant_uuid,
     } = session;
-    while let Some(cmd) = cmd_rx.recv().await {
+    let mut pending = None;
+    while let Some(cmd) = next_command(cmd_rx, &mut pending).await {
         match cmd {
             ApiCommand::RefreshTree => {
                 let outcome = FolderCache::refresh(&mut client, &tenant_uuid).await;
@@ -981,7 +1008,9 @@ async fn perform_sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{write_add_environment, write_remove_environment};
+    use uuid::Uuid;
+
+    use super::{ApiCommand, next_command, write_add_environment, write_remove_environment};
 
     use pcli2::configuration::Configuration;
 
@@ -1055,5 +1084,28 @@ mod tests {
             let result = write_remove_environment("nope");
             assert!(result.is_err());
         });
+    }
+
+    #[tokio::test]
+    async fn queued_listings_collapse_to_the_last_one() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        tx.send(ApiCommand::ListAssets(Some(ids[0]))).unwrap();
+        tx.send(ApiCommand::ListAssets(Some(ids[1]))).unwrap();
+        tx.send(ApiCommand::RefreshTree).unwrap();
+        tx.send(ApiCommand::ListAssets(Some(ids[2]))).unwrap();
+        drop(tx);
+
+        let mut pending = None;
+        let mut order = Vec::new();
+        while let Some(cmd) = next_command(&mut rx, &mut pending).await {
+            order.push(match cmd {
+                ApiCommand::ListAssets(folder) => folder,
+                ApiCommand::RefreshTree => None,
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        // The refresh (`None`) keeps its place between the listings.
+        assert_eq!(order, [Some(ids[1]), None, Some(ids[2])]);
     }
 }

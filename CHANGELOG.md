@@ -8,9 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Clicking a folder's `▸`/`▾` marker in the tree expands or collapses it, the
-  same as `l` and `h`: expanding also shows the folder's assets. A click
-  anywhere else on the row still only selects it.
+- Clicking a folder's marker in the tree expands or collapses it; expanding also
+  shows the folder's assets.
+- Clicking anywhere else on a folder's row shows its assets, as `Enter` does,
+  without expanding it. Clicking the folder already shown leaves the grid alone.
+
+### Changed
+- The folder tree's expand/collapse markers are now `[+]`/`[-]` instead of
+  `▸`/`▾`, which were hard to see and hard to click.
+- Opening several folders in quick succession skips the listings still waiting
+  that a later one has replaced.
 
 ### Fixed
 - The mouse no longer reaches the panes behind the sign-in modal or the

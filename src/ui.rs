@@ -170,12 +170,14 @@ pub fn tree_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
 
 /// Columns each tree level takes: a guide (`│  `) or a connector (`├─ `).
 const TREE_LEVEL_WIDTH: usize = 3;
-/// Columns the expand/collapse marker takes, with the space after it (`▸ `).
-const TREE_MARKER_WIDTH: usize = 2;
+/// Columns the expand/collapse marker takes, with the space after it (`[+] `).
+/// ASCII on purpose: it reads larger than a `▸`, and no terminal draws it as a
+/// double-width emoji the way some do `▶`.
+const TREE_MARKER_WIDTH: usize = 4;
 
 /// Whether a click at `column` lands on `row`'s expand/collapse marker, given
-/// the tree pane's rectangle. The space after the glyph counts too, as a
-/// one-column target is easy to miss. A folder without subfolders draws no
+/// the tree pane's rectangle. The space after it counts too, so a near
+/// miss still toggles. A folder without subfolders draws no
 /// marker, so nothing hits it. The layout mirrors `render_tree`.
 pub fn on_tree_marker(pane: Rect, column: u16, row: &TreeRow) -> bool {
     let start = usize::from(pane.x) + 1 + row.depth * TREE_LEVEL_WIDTH;
@@ -590,7 +592,7 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         ("Error overlay", "Esc/e dismiss · r retry · l sign in"),
         (
             "Mouse",
-            "click focus + select · click ▸/▾ expand/collapse · wheel scroll",
+            "click focus + select · click folder show assets · click [+]/[-] expand/collapse · wheel scroll",
         ),
     ];
 
@@ -1750,9 +1752,9 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             }
 
             let indicator = match (row.has_children, row.expanded) {
-                (true, true) => "▾ ",
-                (true, false) => "▸ ",
-                (false, _) => "  ",
+                (true, true) => "[-] ",
+                (true, false) => "[+] ",
+                (false, _) => "    ",
             };
             spans.push(Span::raw(indicator));
 
@@ -2810,13 +2812,13 @@ mod tests {
         let shows = |app: &App, name: &str| app.rows().iter().any(|row| row.name == name);
 
         app.handle_key(key(KeyCode::Char('G')), &mpsc::unbounded_channel().0);
-        click_marker(&mut app, "root15", "▸");
+        click_marker(&mut app, "root15", "+");
         assert!(shows(&app, "mid15"));
-        click_marker(&mut app, "mid15", "▸");
+        click_marker(&mut app, "mid15", "+");
         assert!(shows(&app, "leaf15"));
-        click_marker(&mut app, "mid15", "▾");
+        click_marker(&mut app, "mid15", "-");
         assert!(!shows(&app, "leaf15"));
-        click_marker(&mut app, "root15", "▾");
+        click_marker(&mut app, "root15", "-");
         assert!(!shows(&app, "mid15"));
         assert_eq!(app.rows().len(), 21);
     }
