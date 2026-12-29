@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Clicking a folder's `▸`/`▾` marker in the tree expands or collapses it, the
+  same as `l` and `h`: expanding also shows the folder's assets. A click
+  anywhere else on the row still only selects it.
+
+### Fixed
+- The mouse no longer reaches the panes behind the sign-in modal or the
+  environment, theme and file pickers.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

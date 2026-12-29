@@ -133,7 +133,7 @@ fn event_loop(
                 }
                 Event::Mouse(mouse) => {
                     if let Ok((width, height)) = size() {
-                        app.handle_mouse(mouse, Rect::new(0, 0, width, height), &ui_state);
+                        app.handle_mouse(mouse, Rect::new(0, 0, width, height), &ui_state, cmd_tx);
                     }
                 }
                 _ => {}

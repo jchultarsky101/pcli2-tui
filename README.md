@@ -158,8 +158,9 @@ when you are not.
   is retryable — a network blip recovers without restarting the TUI.
 - A **help pane**: `?` lists every key in the app, grouped by where it works;
   `?` or Esc closes it.
-- **Mouse support**: click to focus a pane and select a row, the wheel scrolls
-  the pane under the pointer.
+- **Mouse support**: click to focus a pane and select a row, click a folder's
+  `▸`/`▾` marker to expand or collapse it, the wheel scrolls the pane under the
+  pointer.
 - **Vim-style keybindings** (with arrow-key aliases), designed not to collide
   with terminal multiplexers such as Zellij.
 
@@ -389,6 +390,7 @@ refused, and from the error overlay (`l`). It is modal over everything:
 | Action | Effect |
 | --- | --- |
 | Click | Focus the pane and select that row |
+| Click a folder's `▸` / `▾` | Expand the folder and show its assets / collapse it |
 | Wheel | Scroll the pane under the pointer |
 
 ---

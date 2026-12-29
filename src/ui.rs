@@ -24,7 +24,7 @@ use ratatui::{
 
 use crate::api::ErrorOperation;
 use crate::app::{
-    AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SignInStep, SortColumn,
+    AddStep, AddWizard, App, Focus, PickerDialog, PickerStage, SignInStep, SortColumn, TreeRow,
 };
 use crate::theme::{THEMES, Theme};
 
@@ -166,6 +166,20 @@ pub fn tree_row_at(pane: Rect, row: u16, offset: usize) -> Option<usize> {
     // `pane.y + pane.height - 1`; anything between is a list row.
     let in_view = row.checked_sub(pane.y + 1)? as usize;
     (row < pane.y + pane.height.saturating_sub(1)).then_some(in_view + offset)
+}
+
+/// Columns each tree level takes: a guide (`│  `) or a connector (`├─ `).
+const TREE_LEVEL_WIDTH: usize = 3;
+/// Columns the expand/collapse marker takes, with the space after it (`▸ `).
+const TREE_MARKER_WIDTH: usize = 2;
+
+/// Whether a click at `column` lands on `row`'s expand/collapse marker, given
+/// the tree pane's rectangle. The space after the glyph counts too, as a
+/// one-column target is easy to miss. A folder without subfolders draws no
+/// marker, so nothing hits it. The layout mirrors `render_tree`.
+pub fn on_tree_marker(pane: Rect, column: u16, row: &TreeRow) -> bool {
+    let start = usize::from(pane.x) + 1 + row.depth * TREE_LEVEL_WIDTH;
+    row.has_children && (start..start + TREE_MARKER_WIDTH).contains(&usize::from(column))
 }
 
 /// The asset-grid row a click at `row` selects, or `None` when the row is a
@@ -574,7 +588,10 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         ("Sign in", "type · Enter next/sign in · Esc back/cancel"),
         ("Details popup", "y copy · Esc close"),
         ("Error overlay", "Esc/e dismiss · r retry · l sign in"),
-        ("Mouse", "click focus + select · wheel scroll"),
+        (
+            "Mouse",
+            "click focus + select · click ▸/▾ expand/collapse · wheel scroll",
+        ),
     ];
 
     // The panel sizes itself to the content: the longest section line sets the
@@ -2728,6 +2745,80 @@ mod tests {
         // ...and the search window stays on screen underneath it — its title
         // sits above the popup, not covered by it.
         assert!(screen.contains("Search \"rivet\""));
+    }
+
+    /// Clicks go through the real renderer: the marker is found on the drawn
+    /// screen, in a nested tree that overflows its pane and has scrolled, and
+    /// the click must toggle the folder drawn on that line.
+    #[test]
+    fn a_click_on_a_drawn_marker_toggles_that_folder_when_scrolled() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use pcli2::folder_hierarchy::{FolderHierarchy, FolderNode};
+        use pcli2::model::FolderResponse;
+
+        // Twenty roots, each with one subfolder that has a subfolder itself.
+        let mut nodes = std::collections::HashMap::new();
+        let mut root_uuids = Vec::new();
+        for i in 0..20 {
+            let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+            for (level, prefix) in ["root", "mid", "leaf"].iter().enumerate() {
+                let mut folder = FolderResponse::new(&format!("{prefix}{i:02}"));
+                folder.uuid = ids[level];
+                folder.parent_folder_uuid = level.checked_sub(1).map(|up| ids[up]);
+                let children = ids.get(level + 1).copied().into_iter().collect();
+                nodes.insert(ids[level], FolderNode { folder, children });
+            }
+            root_uuids.push(ids[0]);
+        }
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded {
+            hierarchy: FolderHierarchy { nodes, root_uuids },
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut state = UiState::default();
+        let area = Rect::new(0, 0, 80, 24);
+        // Draw, find the marker on the line showing `name`, and click it.
+        let mut click_marker = |app: &mut App, name: &str, glyph: &str| {
+            terminal
+                .draw(|frame| render(frame, app, &mut state))
+                .unwrap();
+            assert!(state.tree_list.offset() > 0, "the tree should be scrolled");
+            let (pane, _) = pane_areas(area, app.tree_percent());
+            let buffer = terminal.backend().buffer();
+            let (x, y) = (pane.y..pane.y + pane.height)
+                .find_map(|y| {
+                    let line: Vec<&str> = (pane.x..pane.x + pane.width)
+                        .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                        .collect();
+                    if !line.concat().contains(name) {
+                        return None;
+                    }
+                    let x = line.iter().position(|symbol| *symbol == glyph)?;
+                    Some((pane.x + x as u16, y))
+                })
+                .unwrap_or_else(|| panic!("no {glyph} drawn for {name}"));
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.handle_mouse(click, area, &state, &tx);
+        };
+        let shows = |app: &App, name: &str| app.rows().iter().any(|row| row.name == name);
+
+        app.handle_key(key(KeyCode::Char('G')), &mpsc::unbounded_channel().0);
+        click_marker(&mut app, "root15", "▸");
+        assert!(shows(&app, "mid15"));
+        click_marker(&mut app, "mid15", "▸");
+        assert!(shows(&app, "leaf15"));
+        click_marker(&mut app, "mid15", "▾");
+        assert!(!shows(&app, "leaf15"));
+        click_marker(&mut app, "root15", "▾");
+        assert!(!shows(&app, "mid15"));
+        assert_eq!(app.rows().len(), 21);
     }
 
     #[test]
