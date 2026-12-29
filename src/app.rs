@@ -21,7 +21,7 @@ use pcli2::folder_hierarchy::FolderHierarchy;
 
 use crate::api::{ApiCommand, ErrorOperation, UiMsg};
 use crate::theme::{THEMES, Theme, load_theme, save_theme};
-use crate::ui::{UiState, asset_row_at, pane_areas, tree_row_at};
+use crate::ui::{UiState, asset_row_at, on_tree_marker, pane_areas, tree_row_at};
 
 /// How far one mouse-wheel notch moves the cursor.
 const WHEEL_STEP: usize = 3;
@@ -2706,18 +2706,42 @@ impl App {
     /// Expand the folder under the cursor (if it has subfolders) and make it the
     /// active folder, loading its assets.
     fn open_folder(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        self.expand_folder();
+        self.load_folder_assets(cmd_tx);
+    }
+
+    /// Expand the folder under the cursor, if it has subfolders to show.
+    fn expand_folder(&mut self) {
         let Some(row) = self.rows.get(self.cursor) else {
             return;
         };
-        let uuid = row.uuid;
         let needs_expand = row.has_children && !row.expanded;
-
-        if let Some(uuid) = uuid.filter(|_| needs_expand) {
+        if let Some(uuid) = row.uuid.filter(|_| needs_expand) {
             self.expanded.insert(uuid);
             self.rebuild_rows();
             self.clamp_cursor();
         }
+    }
 
+    /// Show the assets of the folder under the cursor, for a mouse click. A
+    /// folder that is already shown (or loading) is left alone, so clicking it
+    /// again does not clear and reload the grid; `Enter` still does. A listing
+    /// that failed is tried again.
+    fn show_folder_assets(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        if self.assets_folder != Some(row.uuid) || self.assets_load_failed() {
+            self.load_folder_assets(cmd_tx);
+        }
+    }
+
+    /// Make the folder under the cursor the active one and request its assets.
+    fn load_folder_assets(&mut self, cmd_tx: &UnboundedSender<ApiCommand>) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let uuid = row.uuid;
         self.assets_folder = Some(uuid);
         self.assets_loading = true;
         self.assets.clear();
@@ -3123,16 +3147,28 @@ impl App {
     }
 
     /// Fold a mouse event into state. A click focuses the pane it lands in and
-    /// moves that pane's cursor to the row clicked; the wheel scrolls the pane
+    /// moves that pane's cursor to the row clicked; a click on a folder
+    /// also shows its assets, and one on its `[+]`/`[-]` marker expands it (and
+    /// shows its assets) or collapses it; the wheel scrolls the pane
     /// under the pointer (or the focused pane when the pointer is over chrome);
     /// a horizontal swipe scrolls the asset grid. Geometry and the lists' scroll
     /// offsets come from [`crate::ui`], so a click lands on the row actually
     /// under the pointer — including when that pane is scrolled.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect, ui: &UiState) {
-        // The error overlay, the help pane, the details popup, the threshold
-        // box and the search windows are modal: the mouse is ignored while any
-        // of them is open.
-        if self.error_overlay
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        area: Rect,
+        ui: &UiState,
+        cmd_tx: &UnboundedSender<ApiCommand>,
+    ) {
+        // The sign-in modal, the pickers, the error overlay, the help pane, the
+        // details popup, the threshold box and the search windows are modal:
+        // the mouse is ignored while any of them is open.
+        if self.sign_in_open()
+            || self.picker_open
+            || self.theme_picker_open
+            || self.file_picker_open()
+            || self.error_overlay
             || self.help_open
             || self.detail.is_some()
             || self.geo_input
@@ -3155,6 +3191,22 @@ impl App {
                     self.focus = Focus::Tree;
                     if let Some(index) = tree_row_at(tree_area, mouse.row, ui.tree_list.offset()) {
                         self.cursor = index.min(self.rows.len().saturating_sub(1));
+                        // Below the last row there is no folder to act on, even
+                        // though the cursor clamps to that row. The root has no
+                        // UUID and cannot collapse, so its marker is just part
+                        // of the row.
+                        if let Some(row) = self.rows.get(index) {
+                            let on_marker =
+                                row.uuid.is_some() && on_tree_marker(tree_area, mouse.column, row);
+                            if on_marker && row.expanded {
+                                self.collapse_folder();
+                            } else {
+                                if on_marker {
+                                    self.expand_folder();
+                                }
+                                self.show_folder_assets(cmd_tx);
+                            }
+                        }
                     }
                 } else if over_assets {
                     self.focus = Focus::Assets;
@@ -3674,17 +3726,19 @@ mod tests {
         let area = Rect::new(0, 0, 120, 40);
         let (tree_area, assets_area) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
-        app.assets = vec![asset("a"), asset("b"), asset("c")];
+        let (tx, _rx) = mpsc::unbounded_channel();
 
         // The tree list body starts one row below the top border; the third
         // body row is index 2.
         app.handle_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 3),
+            mouse(MouseEventKind::Down(MouseButton::Left), 10, tree_area.y + 3),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.focus(), Focus::Tree);
         assert_eq!(app.cursor(), 2);
+        app.assets = vec![asset("a"), asset("b"), asset("c")];
 
         // The asset table's first body row is two rows below the top border
         // (border, then header), so this click picks the second asset.
@@ -3696,6 +3750,7 @@ mod tests {
             ),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.focus(), Focus::Assets);
         assert_eq!(app.asset_cursor(), 1);
@@ -3751,6 +3806,7 @@ mod tests {
             ),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.focus(), Focus::Assets);
 
@@ -3768,6 +3824,7 @@ mod tests {
             ),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.focus(), Focus::Tree);
     }
@@ -3781,14 +3838,160 @@ mod tests {
         // user had wheeled down). A click on the first visible screen row must
         // select index 2, not index 0.
         let mut ui = UiState::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
         *ui.tree_list.offset_mut() = 2;
 
         app.handle_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 1),
+            mouse(MouseEventKind::Down(MouseButton::Left), 10, tree_area.y + 1),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), 2);
+    }
+
+    /// The column of a tree row's `[+]`/`[-]` marker: past the pane's border and
+    /// three columns of guides/connector per level.
+    fn marker_x(pane: Rect, depth: u16) -> u16 {
+        pane.x + 1 + 3 * depth
+    }
+
+    #[test]
+    fn clicking_a_folder_marker_expands_and_collapses_it() {
+        let (hierarchy, uuids) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        let ui = UiState::default();
+        app.focus = Focus::Assets;
+
+        // Rows are /, alpha, mid, zeta: `mid` is index 2, one level deep.
+        let click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            marker_x(tree_area, 1),
+            tree_area.y + 3,
+        );
+        app.handle_mouse(click, area, &ui, &tx);
+        assert_eq!(app.focus(), Focus::Tree);
+        assert_eq!(app.cursor(), 2);
+        assert_eq!(row_names(&app), ["/", "alpha", "mid", "sub", "zeta"]);
+        // Expanding is what `l` does, so the folder's assets are requested.
+        match rx.try_recv() {
+            Ok(ApiCommand::ListAssets(uuid)) => assert_eq!(uuid, Some(uuids["mid"])),
+            other => panic!("expected ListAssets(mid), got {other:?}"),
+        }
+
+        // The same click collapses it again, without another request.
+        app.handle_mouse(click, area, &ui, &tx);
+        assert_eq!(row_names(&app), ["/", "alpha", "mid", "zeta"]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clicking_a_folder_shows_its_assets_without_expanding_it() {
+        let (hierarchy, uuids) = build_fixture();
+        let mut app = App::new();
+        app.handle_msg(UiMsg::TreeLoaded { hierarchy });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        let ui = UiState::default();
+        let marker = marker_x(tree_area, 1);
+        let mut click = |app: &mut App, column: u16, body_row: u16| {
+            let event = mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                column,
+                tree_area.y + 1 + body_row,
+            );
+            app.handle_mouse(event, area, &ui, &tx);
+            // Nothing here expands or collapses a folder.
+            assert_eq!(row_names(app), ["/", "alpha", "mid", "zeta"]);
+            match rx.try_recv() {
+                Ok(ApiCommand::ListAssets(folder)) => Some(folder),
+                Ok(other) => panic!("expected ListAssets, got {other:?}"),
+                Err(_) => None,
+            }
+        };
+
+        // zeta's name, the connector before mid's marker, where the leaf
+        // `alpha` would have a marker, and the root's marker.
+        assert_eq!(click(&mut app, marker + 4, 3), Some(Some(uuids["zeta"])));
+        assert_eq!(click(&mut app, marker - 1, 2), Some(Some(uuids["mid"])));
+        assert_eq!(click(&mut app, marker, 1), Some(Some(uuids["alpha"])));
+        assert_eq!(
+            click(&mut app, marker_x(tree_area, 0), 0),
+            Some(None),
+            "the root lists the tenant's own assets"
+        );
+        assert_eq!(app.focus(), Focus::Tree);
+
+        // A result for a folder clicked earlier is not shown for this one.
+        app.handle_msg(UiMsg::AssetsLoaded {
+            folder: Some(uuids["zeta"]),
+            rows: vec![asset("stale")],
+        });
+        assert!(app.assets().is_empty());
+        app.handle_msg(UiMsg::AssetsLoaded {
+            folder: None,
+            rows: vec![asset("fresh")],
+        });
+        assert_eq!(app.assets().len(), 1);
+
+        // Clicking the folder already shown keeps the grid as it is, and so
+        // does the blank space below the last row.
+        assert_eq!(click(&mut app, marker, 0), None);
+        assert_eq!(click(&mut app, marker, 10), None);
+        assert_eq!(app.cursor(), 3);
+        assert_eq!(app.assets().len(), 1);
+    }
+
+    #[test]
+    fn a_marker_click_on_a_scrolled_tree_toggles_the_visible_row() {
+        let mut app = loaded_app();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        // The first visible row is index 2 (`mid`), so the second is `zeta`.
+        let mut ui = UiState::default();
+        *ui.tree_list.offset_mut() = 2;
+
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                marker_x(tree_area, 1),
+                tree_area.y + 2,
+            ),
+            area,
+            &ui,
+            &tx,
+        );
+        assert_eq!(row_names(&app), ["/", "alpha", "mid", "zeta", "inner"]);
+    }
+
+    #[test]
+    fn a_marker_click_is_ignored_behind_a_picker() {
+        let mut app = loaded_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let area = Rect::new(0, 0, 120, 40);
+        let (tree_area, _) = pane_areas(area, app.tree_percent());
+        let ui = UiState::default();
+        app.theme_picker_open = true;
+
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                marker_x(tree_area, 1),
+                tree_area.y + 4,
+            ),
+            area,
+            &ui,
+            &tx,
+        );
+        assert_eq!(app.cursor(), 0);
+        assert_eq!(app.rows().len(), 4);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -3797,18 +4000,21 @@ mod tests {
         let area = Rect::new(0, 0, 120, 40);
         let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
 
         // Rows are /, alpha, mid, zeta (4 rows): one notch down, then up.
         app.handle_mouse(
             mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), WHEEL_STEP);
         app.handle_mouse(
             mouse(MouseEventKind::ScrollUp, 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), 0);
     }
@@ -4056,6 +4262,7 @@ mod tests {
         let area = Rect::new(0, 0, 120, 40);
         let (tree_area, _) = pane_areas(area, app.tree_percent());
         let ui = UiState::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
 
         // A click and a wheel both do nothing while the overlay is open.
         let cursor = app.cursor();
@@ -4063,12 +4270,14 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
         app.handle_mouse(
             mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
     }
@@ -4288,6 +4497,7 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
 
@@ -4298,6 +4508,7 @@ mod tests {
             mouse(MouseEventKind::ScrollDown, 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
     }
@@ -4466,6 +4677,7 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.detail().is_some());
@@ -4691,6 +4903,7 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.geo_input_open());
@@ -4784,6 +4997,7 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Left), 5, tree_area.y + 2),
             area,
             &ui,
+            &tx,
         );
         assert_eq!(app.cursor(), cursor);
         assert!(app.help_open());

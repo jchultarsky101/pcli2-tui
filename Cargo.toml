@@ -6,7 +6,6 @@ rust-version = "1.88"
 description = "Terminal UI for browsing Physna folders and assets, built on the PCLI2 library"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jchultarsky101/pcli2-tui"
-homepage = "https://github.com/jchultarsky101/pcli2-tui"
 readme = "README.md"
 authors = ["Julian Chultarsky <jchultarsky@physna.com>"]
 keywords = ["tui", "physna", "3d", "ratatui", "file-browser"]
